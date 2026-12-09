@@ -24,11 +24,11 @@ NPU_OBJS := $(patsubst %.cpp,%.o,$(NPU_SRCS))
 NPU_DEPS := $(NPU_OBJS:.o=.d)
 -include $(NPU_DEPS)
 
-$(NPU_OBJS): CXXFLAGS += -fPIC
+$(NPU_OBJS): CXXFLAGS += -fPIC -Ivart_ml_runner
 
-$(NPU_TARGET): LDFLAGS += -shared -Lonnx_runner
-$(NPU_TARGET): LDLIBS  := -lonnx_runner -lnpu_runner
-$(NPU_TARGET): $(runner_TARGET) $(ONNX_TARGET)
+$(NPU_TARGET): LDFLAGS += -shared -Lonnx_runner -Lkernel_runner
+$(NPU_TARGET): LDLIBS  := -lonnx_runner -lkernel_runner -lnpu_runner -lm -lpthread
+$(NPU_TARGET): $(runner_TARGET) $(ONNX_TARGET) $(KERNEL_TARGET)
 $(NPU_TARGET): $(NPU_OBJS)
 	$(CXX) $(LDFLAGS) $(NPU_OBJS) $(LDLIBS) -o $@
 
@@ -37,3 +37,4 @@ install: install-vart-ml-lib
 install-vart-ml-lib:
 	install -D $(NPU_TARGET) $(DESTDIR)$(PREFIX)/lib/$(NPU_LIB)
 	install -D vart_ml_runner/vart_runner_factory.hpp $(DESTDIR)$(PREFIX)/include/vart_ml_runner/vart_runner_factory.hpp
+	install -D vart_ml_runner/vart_npu_tensor.hpp $(DESTDIR)$(PREFIX)/include/vart_ml_runner/vart_npu_tensor.hpp

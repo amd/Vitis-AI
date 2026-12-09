@@ -89,14 +89,13 @@ void usage(std::string reason, int exit_type)
 	usage << "vart_ml_tools --ddr           <address> [word to write]" << std::endl;
 	usage << "vart_ml_tools --ddr_index     <index> <offset> [word to write]" << std::endl;
 	usage << "vart_ml_tools --ddr_idx_range <index> <offset> <size> [pattern to write]" << std::endl;
-	usage << "vart_ml_tools --ddr_cmp_range <index> <offset> <size> [pattern to write]" << std::endl;
+	usage << "vart_ml_tools --ddr_cmp_range <index> <offset> <size> <pattern to compare>" << std::endl;
 	if (npu_is_embedded())
 		usage << "vart_ml_tools --ddr_debug     <ip_idx> <address> [512 bits to write, as hex]" << std::endl;
 	usage << "vart_ml_tools --memtile       <address> [word to write]" << std::endl;
 	usage << "vart_ml_tools --memtile_index <index> <offset> [word to write]" << std::endl;
 	usage << "vart_ml_tools --noc           <address> [word to write]" << std::endl;
-	usage << "vart_ml_tools --upload        <address> <binary file>" << std::endl;
-	usage << "vart_ml_tools --upload        <address> <size> <binary file>" << std::endl;
+	usage << "vart_ml_tools --upload        <binary file> <address>" << std::endl;
 	usage << "vart_ml_tools --download      <address> <size> <binary file>" << std::endl;
 	if (npu_is_embedded())
 	{

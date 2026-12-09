@@ -17,6 +17,7 @@
  */
 
 #include <cassert>
+#include <limits>
 #include <onnxruntime/onnxruntime_c_api.h>
 
 #include "onnx_runner.h"
@@ -101,7 +102,7 @@ static int onnx_get_transput_info(const void*           session,
 		return err;
 
 	// Get transput type info.
-	OrtTypeInfo* transput_type_info;
+	OrtTypeInfo* transput_type_info = nullptr;
 	if (transput_type == INPUT)
 		err = ort_check_status(
 		    g_ort->SessionGetInputTypeInfo((OrtSession*)session, index, &transput_type_info));
@@ -109,7 +110,11 @@ static int onnx_get_transput_info(const void*           session,
 		err = ort_check_status(
 		    g_ort->SessionGetOutputTypeInfo((OrtSession*)session, index, &transput_type_info));
 	if (err)
+	{
+		if (transput_type_info)
+			g_ort->ReleaseTypeInfo(transput_type_info);
 		return err;
+	}
 
 	// Get tensor type info.
 	const OrtTensorTypeAndShapeInfo* tensor_type_info;
@@ -170,7 +175,9 @@ clean:
 static int onnx_destroy_transput_info(void* allocator, struct transput_info transput_info)
 {
 	free(transput_info.shape);
-	return ort_check_status(g_ort->AllocatorFree((OrtAllocator*)allocator, transput_info.name));
+	return transput_info.name
+	           ? ort_check_status(g_ort->AllocatorFree((OrtAllocator*)allocator, transput_info.name))
+	           : vart_ml_error::SUCCESS;
 }
 
 int onnx_init(struct onnx_context_global* onnx_context_global)
@@ -208,7 +215,11 @@ int onnx_init_node(const char*                model_path,
 	{
 		err = ort_check_status(g_ort->CreateSessionOptions(&session_options));
 		if (err)
+		{
+			if (session_options)
+				g_ort->ReleaseSessionOptions(session_options);
 			return err;
+		}
 
 		if (disable_cpu_mem_arena)
 		{
@@ -260,8 +271,8 @@ int onnx_init_node(const char*                model_path,
 
 	// And initialize transputs info accordingly.
 	onnx_context_node->input_infos =
-	    (struct transput_info*)malloc(onnx_context_node->input_count * sizeof(struct transput_info));
-	if (onnx_context_node->input_infos == NULL)
+	    (struct transput_info*)calloc(onnx_context_node->input_count, sizeof(struct transput_info));
+	if (onnx_context_node->input_count != 0 && onnx_context_node->input_infos == NULL)
 		return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
 	for (size_t i = 0; (i < onnx_context_node->input_count) && !err; i++)
 	{
@@ -284,8 +295,8 @@ int onnx_init_node(const char*                model_path,
 
 	// And initialize transput info accordingly.
 	onnx_context_node->output_infos =
-	    (struct transput_info*)malloc(onnx_context_node->output_count * sizeof(struct transput_info));
-	if (onnx_context_node->output_infos == NULL)
+	    (struct transput_info*)calloc(onnx_context_node->output_count, sizeof(struct transput_info));
+	if (onnx_context_node->output_count != 0 && onnx_context_node->output_infos == NULL)
 		return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
 	for (size_t i = 0; (i < onnx_context_node->output_count) && !err; i++)
 	{
@@ -304,47 +315,154 @@ int onnx_init_node(const char*                model_path,
 
 void onnx_destroy(struct onnx_context_global onnx_context_global)
 {
-	g_ort->ReleaseMemoryInfo((OrtMemoryInfo*)onnx_context_global.memory_info);
-	g_ort->ReleaseEnv((OrtEnv*)onnx_context_global.env);
+	if (onnx_context_global.memory_info)
+		g_ort->ReleaseMemoryInfo((OrtMemoryInfo*)onnx_context_global.memory_info);
+	if (onnx_context_global.env)
+		g_ort->ReleaseEnv((OrtEnv*)onnx_context_global.env);
 }
 
 int onnx_destroy_node(struct onnx_context_node onnx_context_node)
 {
 	int err = vart_ml_error::SUCCESS;
 
-	for (size_t i = 0; i < onnx_context_node.input_count; i++)
-		err = onnx_destroy_transput_info(onnx_context_node.allocator, onnx_context_node.input_infos[i]);
+	if (onnx_context_node.input_infos != nullptr)
+	{
+		for (size_t i = 0; i < onnx_context_node.input_count; i++)
+			err = onnx_destroy_transput_info(onnx_context_node.allocator, onnx_context_node.input_infos[i]);
+	}
 	free(onnx_context_node.input_infos);
 
-	for (size_t i = 0; i < onnx_context_node.output_count; i++)
-		err = onnx_destroy_transput_info(onnx_context_node.allocator, onnx_context_node.output_infos[i]);
+	if (onnx_context_node.output_infos != nullptr)
+	{
+		for (size_t i = 0; i < onnx_context_node.output_count; i++)
+			err = onnx_destroy_transput_info(onnx_context_node.allocator, onnx_context_node.output_infos[i]);
+	}
 	free(onnx_context_node.output_infos);
 
-	g_ort->ReleaseAllocator((OrtAllocator*)onnx_context_node.allocator);
-	g_ort->ReleaseSession((OrtSession*)onnx_context_node.session);
+	if (onnx_context_node.allocator)
+		g_ort->ReleaseAllocator((OrtAllocator*)onnx_context_node.allocator);
+	if (onnx_context_node.session)
+		g_ort->ReleaseSession((OrtSession*)onnx_context_node.session);
 
 	return err;
 }
 
-int onnx_run_inference(struct onnx_context_node onnx_context_node,
-                       const void*              memory_info,
-                       const char**             input_names,
-                       const int64_t**          input_shapes,
-                       void**                   inbufs,
-                       const char**             output_names,
-                       const int64_t**          output_shapes,
-                       void**                   outbufs)
+int onnx_run_inference(struct onnx_context_node                 onnx_context_node,
+                       const void*                              memory_info,
+                       const char**                             input_names,
+                       const std::vector<std::vector<int64_t>>& input_shapes,
+                       const std::vector<onnx_buffer>&          inbufs,
+                       const char**                             output_names,
+                       const std::vector<std::vector<int64_t>>& output_shapes,
+                       const std::vector<onnx_buffer>&          outbufs)
 {
-	int err;
+	// Validate before allocating binding objects. Required sizes use ONNX's
+	// data type and resolved shape, rather than the caller's tensor metadata.
+	auto check_buffers = [](const std::vector<onnx_buffer>&          buffers,
+	                        const transput_info*                     infos,
+	                        size_t                                   count,
+	                        const char**                             names,
+	                        const std::vector<std::vector<int64_t>>& shapes,
+	                        std::vector<size_t>&                     sizes) {
+		if (buffers.size() != count || (!shapes.empty() && shapes.size() != count))
+			return static_cast<int>(vart_ml_error::CONFIG_BAD_ARGUMENT);
 
-	OrtIoBinding* io_binding;
-	err = ort_check_status(g_ort->CreateIoBinding((OrtSession*)onnx_context_node.session, &io_binding));
+		for (size_t i = 0; i < count; i++)
+		{
+			size_t index = i;
+			if (names != nullptr)
+				for (index = 0; index < count; index++)
+					if (strcmp(names[i], infos[index].name) == 0)
+						break;
+
+			if (index == count)
+				return static_cast<int>(vart_ml_error::CONFIG_BAD_ARGUMENT);
+
+			size_t required = infos[index].size;
+			if (!shapes.empty() && !shapes[i].empty())
+			{
+				// Validate rank before reading any supplied dimensions.
+				if (shapes[i].size() != infos[index].shape_len)
+					return static_cast<int>(vart_ml_error::CONFIG_BAD_ARGUMENT);
+				int err =
+				    size_of_ort_tensor_type((ONNXTensorElementDataType)infos[index].data_type, &required);
+				if (err)
+					return err;
+
+				for (size_t d = 0; d < infos[index].shape_len; d++)
+				{
+					const int64_t dimension = shapes[i][d];
+					if (dimension <= 0
+					    || static_cast<uint64_t>(dimension) > std::numeric_limits<size_t>::max()
+					    || required > std::numeric_limits<size_t>::max() / static_cast<size_t>(dimension))
+						return static_cast<int>(vart_ml_error::CONFIG_BAD_ARGUMENT);
+					required *= static_cast<size_t>(dimension);
+				}
+			}
+			if (required == 0 || buffers[i].data == nullptr || required > buffers[i].capacity)
+				return vart_ml_log_err_msg(
+				    vart_ml_error::CONFIG_BAD_ARGUMENT,
+				    "Invalid buffer for ONNX tensor %s: requires %zu bytes, capacity %zu.\n",
+				    infos[index].name,
+				    required,
+				    buffers[i].capacity);
+			sizes[i] = required;
+		}
+		return static_cast<int>(vart_ml_error::SUCCESS);
+	};
+
+	std::vector<size_t> input_sizes(onnx_context_node.input_count);
+	int                 err = check_buffers(inbufs,
+                            onnx_context_node.input_infos,
+                            onnx_context_node.input_count,
+                            input_names,
+                            input_shapes,
+                            input_sizes);
 	if (err)
 		return err;
 
-	OrtValue** input_tensors = (OrtValue**)malloc(onnx_context_node.input_count * sizeof(OrtValue*));
-	if (input_tensors == NULL)
-		return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
+	std::vector<size_t> output_sizes(onnx_context_node.output_count);
+	err = check_buffers(outbufs,
+	                    onnx_context_node.output_infos,
+	                    onnx_context_node.output_count,
+	                    output_names,
+	                    output_shapes,
+	                    output_sizes);
+	if (err)
+		return err;
+
+	// Own every handle as soon as ONNX creates it. Null entries allow cleanup
+	// after partial tensor creation, binding failures, or an execution error.
+	struct inference_resources
+	{
+		OrtIoBinding*          binding = nullptr;
+		std::vector<OrtValue*> inputs;
+		std::vector<OrtValue*> outputs;
+
+		inference_resources(size_t input_count, size_t output_count)
+		    : inputs(input_count, nullptr), outputs(output_count, nullptr)
+		{
+		}
+		~inference_resources()
+		{
+			for (auto* tensor : outputs)
+				if (tensor != nullptr)
+					g_ort->ReleaseValue(tensor);
+			for (auto* tensor : inputs)
+				if (tensor != nullptr)
+					g_ort->ReleaseValue(tensor);
+			if (binding != nullptr)
+				g_ort->ReleaseIoBinding(binding);
+		}
+		inference_resources(const inference_resources&)            = delete;
+		inference_resources& operator=(const inference_resources&) = delete;
+	} resources(onnx_context_node.input_count, onnx_context_node.output_count);
+
+	err =
+	    ort_check_status(g_ort->CreateIoBinding((OrtSession*)onnx_context_node.session, &resources.binding));
+	if (err)
+		return err;
+
 	for (size_t user_idx = 0; user_idx < onnx_context_node.input_count; user_idx++)
 	{
 		// If the user specified input names, they may not be in the same order as the inputs read in the ONNX
@@ -355,51 +473,30 @@ int onnx_run_inference(struct onnx_context_node onnx_context_node,
 				if (strcmp(input_names[user_idx], onnx_context_node.input_infos[onnx_idx].name) == 0)
 					break;
 
-		// If the user specified input shapes, use it and compute corresponding size.
 		const int64_t* input_shape = onnx_context_node.input_infos[onnx_idx].shape;
-		size_t         input_size  = onnx_context_node.input_infos[onnx_idx].size;
-		if ((input_shapes != NULL) && (input_shapes[user_idx] != NULL))
-		{
-			input_shape = input_shapes[user_idx];
-			err         = size_of_ort_tensor_type(
-                (ONNXTensorElementDataType)onnx_context_node.input_infos[onnx_idx].data_type, &input_size);
-			if (err)
-				return err;
-
-			for (size_t s = 0; s < onnx_context_node.input_infos[onnx_idx].shape_len; s++)
-				input_size *= input_shape[s];
-		}
-		// If size is 0, there is a variable dimension in the model's shape. The user should have specified a
-		// shape.
-		else if (input_size == 0)
-			return vart_ml_log_err_msg(
-			    vart_ml_error::CONFIG_BAD_ARGUMENT,
-			    "Unspecified shape for input tensor %s. Tensor has a variable shape.\n",
-			    onnx_context_node.input_infos[onnx_idx].name);
+		if (!input_shapes.empty() && !input_shapes[user_idx].empty())
+			input_shape = input_shapes[user_idx].data();
+		const size_t input_size = input_sizes[user_idx];
 
 		// Create tensor.
 		err = ort_check_status(g_ort->CreateTensorWithDataAsOrtValue(
 		    (OrtMemoryInfo*)memory_info,
-		    inbufs[user_idx],
+		    inbufs[user_idx].data,
 		    input_size,
 		    input_shape,
 		    onnx_context_node.input_infos[onnx_idx].shape_len,
 		    (ONNXTensorElementDataType)onnx_context_node.input_infos[onnx_idx].data_type,
-		    input_tensors + user_idx));
+		    &resources.inputs[user_idx]));
 		if (err)
 			return err;
 
 		// Bind the tensor.
 		err = ort_check_status(g_ort->BindInput(
-		    io_binding, onnx_context_node.input_infos[onnx_idx].name, input_tensors[user_idx]));
+		    resources.binding, onnx_context_node.input_infos[onnx_idx].name, resources.inputs[user_idx]));
 		if (err)
 			return err;
 	}
 
-	// Create an array of output tensors with outbufs as values.
-	OrtValue** output_tensors = (OrtValue**)malloc(onnx_context_node.output_count * sizeof(OrtValue*));
-	if (output_tensors == NULL)
-		return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
 	for (size_t user_idx = 0; user_idx < onnx_context_node.output_count; user_idx++)
 	{
 		// If the user specified output names, they may not be in the same order as the outputs read in the
@@ -410,61 +507,36 @@ int onnx_run_inference(struct onnx_context_node onnx_context_node,
 				if (strcmp(output_names[user_idx], onnx_context_node.output_infos[onnx_idx].name) == 0)
 					break;
 
-		// If the user specified output shapes, use it and compute corresponding size.
 		const int64_t* output_shape = onnx_context_node.output_infos[onnx_idx].shape;
-		size_t         output_size  = onnx_context_node.output_infos[onnx_idx].size;
-		if ((output_shapes != NULL) && (output_shapes[user_idx] != NULL))
-		{
-			output_shape = output_shapes[user_idx];
-			err          = size_of_ort_tensor_type(
-                (ONNXTensorElementDataType)onnx_context_node.output_infos[onnx_idx].data_type, &output_size);
-			if (err)
-				return err;
-
-			for (size_t s = 0; s < onnx_context_node.output_infos[onnx_idx].shape_len; s++)
-				output_size *= output_shape[s];
-		}
-		// If size is 0, there is a variable dimension in the model's shape. The user should have specified a
-		// shape.
-		else if (output_size == 0)
-			return vart_ml_log_err_msg(
-			    vart_ml_error::CONFIG_BAD_ARGUMENT,
-			    "Unspecified shape for output tensor %s. Tensor has a variable shape.\n",
-			    onnx_context_node.output_infos[onnx_idx].name);
+		if (!output_shapes.empty() && !output_shapes[user_idx].empty())
+			output_shape = output_shapes[user_idx].data();
+		const size_t output_size = output_sizes[user_idx];
 
 		// Create tensor.
 		err = ort_check_status(g_ort->CreateTensorWithDataAsOrtValue(
 		    (OrtMemoryInfo*)memory_info,
-		    outbufs[user_idx],
+		    outbufs[user_idx].data,
 		    output_size,
 		    output_shape,
 		    onnx_context_node.output_infos[onnx_idx].shape_len,
 		    (ONNXTensorElementDataType)onnx_context_node.output_infos[onnx_idx].data_type,
-		    output_tensors + user_idx));
+		    &resources.outputs[user_idx]));
 		if (err)
 			return err;
 
 		// Bind the tensor.
 		err = ort_check_status(g_ort->BindOutput(
-		    io_binding, onnx_context_node.output_infos[onnx_idx].name, output_tensors[user_idx]));
+		    resources.binding, onnx_context_node.output_infos[onnx_idx].name, resources.outputs[user_idx]));
 		if (err)
 			return err;
 	}
 
 	// Run the inference.
-	err = ort_check_status(g_ort->RunWithBinding((OrtSession*)onnx_context_node.session, NULL, io_binding));
+	err = ort_check_status(
+	    g_ort->RunWithBinding((OrtSession*)onnx_context_node.session, NULL, resources.binding));
 	if (err)
 		return err;
 
-	// Clean up.
-	// Note: ReleaseValue does not free buffer within tensor when it was given from outside.
-	for (size_t i = 0; i < onnx_context_node.input_count; i++)
-		g_ort->ReleaseValue(input_tensors[i]);
-	for (size_t i = 0; i < onnx_context_node.output_count; i++)
-		g_ort->ReleaseValue(output_tensors[i]);
-	free(input_tensors);
-	free(output_tensors);
-	g_ort->ReleaseIoBinding(io_binding);
-
+	// Releasing the handles does not free the caller-supplied tensor buffers.
 	return vart_ml_error::SUCCESS;
 }

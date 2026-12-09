@@ -29,6 +29,7 @@ MODULES += io
 MODULES += npu_runner
 MODULES += vart_ml_tools
 MODULES += onnx_runner
+MODULES += kernel_runner
 MODULES += vart_ml_runner
 
 ifndef DISABLE_PYTHON

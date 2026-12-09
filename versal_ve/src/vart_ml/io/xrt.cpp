@@ -17,10 +17,13 @@
  */
 
 #include <assert.h>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <vector>
 
@@ -34,6 +37,7 @@
 
 #include "utils/fpga_info.h"
 #include "utils/log.h"
+#include "utils/npu_reg.h"
 #include "utils/shell.h"
 #include "xrt.h"
 
@@ -55,8 +59,12 @@ constexpr uint64_t MC_AIE_BASE_ADDR[] = { 0x000800000000ULL, 0x00c000000000ULL, 
 static FpgaFamily            l_family;
 static enum FpgaArchitecture l_arch;
 static std::mutex            xrt_mutex;
-static bool                  is_peripheral_ready = false;
-static bool                  is_arch_set         = false;
+// When both are needed, acquire xrt_mutex before xrt_buffer_mutex.
+static std::shared_mutex xrt_buffer_mutex;
+// Keep operations on caller-owned BOs serialized: their aliases are not in our registry.
+static std::mutex xrt_external_buffer_mutex;
+static bool       is_peripheral_ready = false;
+static bool       is_arch_set         = false;
 
 typedef struct
 {
@@ -69,17 +77,27 @@ typedef struct
 	int32_t                            connect_count;
 } ip_handle;
 
+struct memory_bank
+{
+	uint32_t index;
+	uint64_t base_address;
+	uint64_t size_in_bytes;
+};
+
 typedef struct
 {
 	xrt::device*                            device;
 	xrt::hw_context*                        hw_context;
 	std::vector<ip_handle>                  ip;
-	std::vector<uint32_t>                   mem_bnk_idxs;
+	std::vector<memory_bank>                mem_bnk;
 	std::vector<std::map<uint64_t, size_t>> bo_addr_map; /* per bank: physical_addr -> size */
 	xrt::xclbin*                            xclbin_handle;
 	std::map<void*, xrt::bo*>               bo_map;
 	std::map<void*, xrt::bo*>               sub_bo_map;
+	std::map<void*, xrt::bo*>               imported_bo_map;
 	std::map<xrt::bo*, size_t>              bo_ddr_map;
+	// Parent and sub-buffer BOs share a lock for their underlying allocation.
+	std::map<xrt::bo*, std::shared_ptr<std::mutex>> bo_mutex_map;
 } XrtHandle;
 
 static int get_devicetree_fpgafamily(FpgaFamily* family)
@@ -116,7 +134,7 @@ static int get_devicetree_fpgafamily(FpgaFamily* family)
 	return vart_ml_log_err_msg(CONFIG_UNEXPECTED_FPGA_FAMILY, "Unknown FPGA family.\n");
 }
 
-static int get_npu_memory_bnk_indexes(void* handle, std::vector<uint32_t>& mem_indexes)
+static int get_npu_memory_banks(void* handle, std::vector<memory_bank>& mem_banks)
 {
 	XrtHandle* xrt_handle = (XrtHandle*)handle;
 
@@ -126,13 +144,30 @@ static int get_npu_memory_bnk_indexes(void* handle, std::vector<uint32_t>& mem_i
 	if (get_user_config("xrt.ddr_mapping", &ddr_mapping_info) == vart_ml_error::SUCCESS
 	    && ddr_mapping_info != NULL)
 	{
-		std::istringstream ss(ddr_mapping_info);
+		const std::string mapping(ddr_mapping_info);
+		if (mapping.empty() || mapping.back() == ':')
+			return vart_ml_log_err_msg(vart_ml_error::CONFIG_UNEXPECTED_ARG_VALUE,
+			                           "Invalid xrt.ddr_mapping value \"%s\": expected a nonempty list of "
+			                           "bank indexes without a trailing ':'.\n",
+			                           ddr_mapping_info);
+
+		std::istringstream ss(mapping);
 		std::string        token;
 		while (std::getline(ss, token, ':'))
 		{
 			try
 			{
-				mem_indexes.push_back(static_cast<uint32_t>(std::stoul(token)));
+				size_t              consumed;
+				const unsigned long index = std::stoul(token, &consumed);
+				if (token.empty() || token[0] == '-' || consumed != token.size() || index >= mem_lists.size())
+					return vart_ml_log_err_msg(
+					    vart_ml_error::CONFIG_UNEXPECTED_ARG_VALUE,
+					    "Invalid xrt.ddr_mapping bank index '%s': xclbin contains %zu memory banks.\n",
+					    token.c_str(),
+					    mem_lists.size());
+				mem_banks.push_back({ static_cast<uint32_t>(index),
+				                      mem_lists[index].get_base_address(),
+				                      static_cast<uint64_t>(mem_lists[index].get_size_kb()) * 1024 });
 			}
 			catch (const std::exception&)
 			{
@@ -184,20 +219,51 @@ static int get_npu_memory_bnk_indexes(void* handle, std::vector<uint32_t>& mem_i
 	}
 
 	for (auto& [base_addr, entry] : mem_per_base)
-		mem_indexes.push_back(entry.first);
+	{
+		if (entry.first >= mem_lists.size())
+			return vart_ml_log_err_msg(vart_ml_error::CONFIG_UNEXPECTED_ARG_VALUE,
+			                           "DDR bank index %u exceeds xclbin memory bank count %zu.\n",
+			                           entry.first,
+			                           mem_lists.size());
+		mem_banks.push_back({ entry.first, base_addr, entry.second * 1024 });
+	}
 
 	return vart_ml_error::SUCCESS;
 }
 
-static xrt::bo* get_bo_or_sub(XrtHandle* xrt_handle, void* ddr_vaddr)
+// Caller must hold xrt_buffer_mutex until it has finished using the BO or mutex.
+static std::mutex& get_bo_mutex(XrtHandle* xrt_handle, xrt::bo* bo)
 {
-	std::map<void*, xrt::bo*>::iterator bo_itr;
+	if (auto it = xrt_handle->bo_mutex_map.find(bo); it != xrt_handle->bo_mutex_map.end())
+		return *it->second;
+	return xrt_external_buffer_mutex;
+}
 
-	if ((bo_itr = xrt_handle->bo_map.find(ddr_vaddr)) != xrt_handle->bo_map.end())
-		return bo_itr->second;
+// Caller must hold xrt_buffer_mutex until it has finished using the returned BO.
+static xrt::bo* get_bo_or_sub(XrtHandle* xrt_handle, void* buffer)
+{
+	if (auto it = xrt_handle->bo_map.find(buffer); it != xrt_handle->bo_map.end())
+		return it->second;
 
-	if ((bo_itr = xrt_handle->sub_bo_map.find(ddr_vaddr)) != xrt_handle->sub_bo_map.end())
-		return bo_itr->second;
+	// Sub-buffer ownership uses the unique buffer-object pointer.
+	if (auto it = xrt_handle->sub_bo_map.find(buffer); it != xrt_handle->sub_bo_map.end())
+		return it->second;
+
+	if (auto it = xrt_handle->imported_bo_map.find(buffer); it != xrt_handle->imported_bo_map.end())
+		return it->second;
+
+	// PL memory-access paths pass a mapped address instead of a BO handle.
+	for (const auto& [identity, bo] : xrt_handle->imported_bo_map)
+		if (bo->map() == buffer)
+			return bo;
+
+	// Existing memory-access paths may pass a mapped address instead.
+	for (const auto& [identity, bo] : xrt_handle->sub_bo_map)
+	{
+		std::lock_guard<std::mutex> lock(get_bo_mutex(xrt_handle, bo));
+		if (bo->map() == buffer)
+			return bo;
+	}
 
 	return nullptr;
 }
@@ -341,15 +407,18 @@ int create_ip_context(void** handle)
 
 static void disconnect_ip_helper(ip_handle& ip)
 {
-	if (ip.ip_handle)
-		delete ip.ip_handle;
+	// Destroy the interrupt while its parent IP is still alive.
+	delete ip.ip_interrupt;
+	ip.ip_interrupt = nullptr;
 
-	if (ip.ip_interrupt)
-		delete ip.ip_interrupt;
+	delete ip.ip_handle;
+	ip.ip_handle = nullptr;
 }
 
 int disconnect_ip(void* handle, uint32_t ip_idx)
 {
+	std::lock_guard<std::mutex> disconnect_ip_mutex_lock(xrt_mutex);
+
 	uint32_t nb_ip = get_nb_ip(handle);
 	if (ip_idx >= nb_ip)
 		return vart_ml_log_err_msg(vart_ml_error::CONFIG_UNEXPECTED_ARG_VALUE,
@@ -423,93 +492,124 @@ static int parse_ip_fpga_info(void* handle, uint32_t ip_idx)
 	return vart_ml_error::SUCCESS;
 }
 
+// Caller holds xrt_mutex. The IP may still be locally owned during connection.
+static void
+set_ddr_base_address(xrt::ip& ip, const std::vector<memory_bank>& mem_banks, uint32_t mctrl_ddr_id)
+{
+	for (size_t i = 0; i < mem_banks.size(); ++i)
+	{
+		const uint64_t mem_base = mem_banks[i].base_address;
+		// Match the backend helpers: convert register offsets to XRT byte offsets.
+		const uint32_t low_offset =
+		    (l_arch == FpgaArchitecture::V2) ? VERSAL_BASE_MEM_OFFSET_V2(i) : VERSAL_BASE_MEM_OFFSET_V1C(i);
+		const uint32_t high_offset = low_offset + sizeof(uint32_t);
+
+		ip.write_register(low_offset * sizeof(uint32_t), static_cast<uint32_t>(mem_base));
+		ip.write_register(high_offset * sizeof(uint32_t), static_cast<uint32_t>(mem_base >> 32));
+	}
+
+	// V2 has no master-control DDR ID register.
+	if (l_arch != FpgaArchitecture::AIEML_V1C)
+		return;
+
+	ip.write_register(MCTRL_DDR_ID_V1C * sizeof(uint32_t), mctrl_ddr_id);
+}
+
 int connect_ip(void* handle, uint32_t ip_idx)
 {
-	XrtHandle* xrt_handle = (XrtHandle*)handle;
-	auto&      ip         = xrt_handle->ip[ip_idx];
-	int        err;
+	auto* xrt_handle = (XrtHandle*)handle;
 
 	std::lock_guard<std::mutex> connect_ip_mutex_lock(xrt_mutex);
 
-	uint32_t nb_ip = get_nb_ip(handle);
+	const uint32_t nb_ip = get_nb_ip(handle);
 	if (ip_idx >= nb_ip)
-	{
-		err = vart_ml_log_err_msg(
+		return vart_ml_log_err_msg(
 		    CONFIG_UNEXPECTED_ARG_VALUE, "IP index (%u) exceeds IP count (%u)\n", ip_idx, nb_ip);
-		goto cleanup;
-	}
 
+	// Access the IP only after validating its index.
+	auto& ip = xrt_handle->ip[ip_idx];
 	if (ip.fpga_info.empty())
 	{
-		err = parse_ip_fpga_info(handle, ip_idx);
+		int err = parse_ip_fpga_info(handle, ip_idx);
 		if (err)
-			goto cleanup;
+			return err;
 	}
 
-	if (++ip.connect_count > 1)
+	if (ip.connect_count > 0)
+	{
+		++ip.connect_count;
 		return vart_ml_error::SUCCESS;
+	}
 
-	ip.ip_handle = new xrt::ip(*xrt_handle->hw_context, ip.kernel_name);
-
-	// Plug interrupt
 	try
 	{
-		ip.ip_interrupt = new xrt::ip::interrupt(ip.ip_handle->create_interrupt_notify());
+		auto ip_handle = std::make_unique<xrt::ip>(*xrt_handle->hw_context, ip.kernel_name);
+		auto interrupt = std::make_unique<xrt::ip::interrupt>(ip_handle->create_interrupt_notify());
+
+		if (is_peripheral_ready && !ip.is_pp
+		    && (l_arch == FpgaArchitecture::V2 || l_arch == FpgaArchitecture::AIEML_V1C))
+		{
+			uint32_t mctrl_ddr_id = 0;
+			if (l_arch == FpgaArchitecture::AIEML_V1C)
+			{
+				const int err =
+				    get_fpga_info_uint32(ip.fpga_info,
+				                         "externalMemoryOrganization.genericMemorySectionId.externalMemory",
+				                         mctrl_ddr_id);
+				if (err)
+					return err;
+			}
+			set_ddr_base_address(*ip_handle, xrt_handle->mem_bnk, mctrl_ddr_id);
+		}
+
+		// Publish resources and the first connection only after initialization succeeds.
+		ip.ip_handle     = ip_handle.release();
+		ip.ip_interrupt  = interrupt.release();
+		ip.connect_count = 1;
 	}
-	catch (std::exception& ex)
+	catch (const std::exception& ex)
 	{
-		err = vart_ml_log_err_msg(
-		    XRT_INTERRUPT_ERROR, "Failed to create interrupt notifier, reason : %s\n", ex.what());
-		goto cleanup;
+		return vart_ml_log_err_msg(
+		    XRT_INTERRUPT_ERROR,
+		    "Failed to initialize XRT IP, DDR base registers or interrupt notifier, reason: %s\n",
+		    ex.what());
 	}
 
 	return vart_ml_error::SUCCESS;
-
-cleanup:
-	delete xrt_handle->device;
-
-	for (auto& ip : xrt_handle->ip)
-		delete ip.ip_handle;
-
-	delete xrt_handle;
-	handle = NULL;
-
-	return err;
 }
 
 int connect_peripherals(void* handle)
 {
-	XrtHandle* xrt_handle = (XrtHandle*)handle;
-	int        err;
+	auto* xrt_handle = (XrtHandle*)handle;
 
-	if (!is_peripheral_ready)
+	std::lock_guard<std::mutex>         connect_peripherals_mutex_lock(xrt_mutex);
+	std::unique_lock<std::shared_mutex> buffer_lock(xrt_buffer_mutex);
+
+	if (is_peripheral_ready)
+		return vart_ml_error::SUCCESS;
+
+	try
 	{
-		if (xrt_handle->mem_bnk_idxs.empty())
-		{
-			if (get_npu_memory_bnk_indexes(xrt_handle, xrt_handle->mem_bnk_idxs))
-			{
-				err = vart_ml_log_err_msg(XCLBIN_FILE_ERROR,
-				                          "Failed to get memory bank indexes for creating XRT BOs\n");
-				goto cleanup;
-			}
-			xrt_handle->bo_addr_map.resize(xrt_handle->mem_bnk_idxs.size());
-		}
+		decltype(xrt_handle->mem_bnk) mem_banks;
+		const int                     err = get_npu_memory_banks(xrt_handle, mem_banks);
+		if (err)
+			return err;
 
+		decltype(xrt_handle->bo_addr_map) buffer_maps;
+		buffer_maps.resize(mem_banks.size());
+
+		// Publish peripheral resources only after initialization succeeds.
+		xrt_handle->mem_bnk.swap(mem_banks);
+		xrt_handle->bo_addr_map.swap(buffer_maps);
 		is_peripheral_ready = true;
+	}
+	catch (const std::exception& ex)
+	{
+		return vart_ml_log_err_msg(
+		    XCLBIN_FILE_ERROR, "Failed to initialize XRT peripherals, reason: %s\n", ex.what());
 	}
 
 	return vart_ml_error::SUCCESS;
-
-cleanup:
-	delete xrt_handle->device;
-
-	for (auto& ip : xrt_handle->ip)
-		delete ip.ip_handle;
-
-	delete xrt_handle;
-	handle = NULL;
-
-	return err;
 }
 
 int get_ip_from_timestamp(void* handle, uint32_t timestamp, uint32_t* ip_idx)
@@ -673,7 +773,8 @@ int ddr_allocate(void* handle, uint64_t size, uint32_t ddr, struct addr* addr)
 	if (!is_arch_set)
 		throw std::runtime_error(vart_ml_error::exception_message(vart_ml_error::CONFIG_MISSING_FPGA_INFO));
 
-	addr->ddr_vaddr      = static_cast<xrt::bo*>(ddr_malloc(handle, ddr, size))->map();
+	auto* buffer         = static_cast<xrt::bo*>(ddr_malloc(handle, ddr, size));
+	addr->ddr_vaddr      = buffer ? buffer->map() : nullptr;
 	addr->offset         = 0;
 	addr->nbuff_conf_val = 0;
 
@@ -694,8 +795,8 @@ int ddr_allocate(void* handle, uint64_t size, uint32_t ddr, struct addr* addr)
 int
 ddr_allocate_sub(void* handle, struct addr* parent_addr, uint64_t offset, uint64_t size, struct addr* addr)
 {
-	addr->ddr_vaddr =
-	    static_cast<xrt::bo*>(ddr_malloc_sub(handle, parent_addr->ddr_vaddr, offset, size))->map();
+	// Keep the object identity so cleanup can distinguish overlapping views.
+	addr->ddr_vaddr      = ddr_malloc_sub(handle, parent_addr->ddr_vaddr, offset, size);
 	addr->offset         = 0;
 	addr->nbuff_conf_val = 0;
 
@@ -716,11 +817,10 @@ ddr_allocate_sub(void* handle, struct addr* parent_addr, uint64_t offset, uint64
 // First-fit scan: returns true if a contiguous gap >= size exists in DDR bank ddrIdx.
 static bool xrt_has_gap(XrtHandle* xrt_handle, size_t ddrIdx, size_t size)
 {
-	std::vector<xrt::xclbin::mem> mem_lists = xrt_handle->xclbin_handle->get_mems();
-	const xrt::xclbin::mem&       bank      = mem_lists[xrt_handle->mem_bnk_idxs[ddrIdx]];
-	uint64_t                      bank_base = bank.get_base_address();
-	uint64_t                      bank_end  = bank_base + bank.get_size_kb() * 1024;
-	uint64_t                      candidate = bank_base;
+	const auto&    bank      = xrt_handle->mem_bnk[ddrIdx];
+	const uint64_t bank_base = bank.base_address;
+	const uint64_t bank_end  = bank_base + bank.size_in_bytes;
+	uint64_t       candidate = bank_base;
 
 	for (const auto& entry : xrt_handle->bo_addr_map[ddrIdx])
 	{
@@ -737,7 +837,7 @@ void* ddr_malloc(void* handle, size_t ddrIdx, size_t size)
 	xrt::device* device     = xrt_handle->device;
 	xrt::bo*     bo_handle  = NULL;
 
-	std::lock_guard<std::mutex> malloc_mutex_lock(xrt_mutex);
+	std::unique_lock<std::shared_mutex> malloc_mutex_lock(xrt_buffer_mutex);
 
 	if (!xrt_has_gap(xrt_handle, ddrIdx, size))
 	{
@@ -750,7 +850,17 @@ void* ddr_malloc(void* handle, size_t ddrIdx, size_t size)
 
 	try
 	{
-		bo_handle = new xrt::bo(*device, size, xrt_handle->mem_bnk_idxs[ddrIdx]);
+		auto buffer_mutex = std::make_shared<std::mutex>();
+		bo_handle         = new xrt::bo(*device, size, xrt_handle->mem_bnk[ddrIdx].index);
+		try
+		{
+			xrt_handle->bo_mutex_map.emplace(bo_handle, std::move(buffer_mutex));
+		}
+		catch (...)
+		{
+			delete bo_handle;
+			throw;
+		}
 	}
 	catch (std::exception& ex)
 	{
@@ -760,10 +870,9 @@ void* ddr_malloc(void* handle, size_t ddrIdx, size_t size)
 
 	// XRT silently allocates in another bank when the requested one is full instead of returning an error.
 	// Verify the BO actually landed in the bank we asked for.
-	std::vector<xrt::xclbin::mem> mem_lists = xrt_handle->xclbin_handle->get_mems();
-	const xrt::xclbin::mem&       bank      = mem_lists[xrt_handle->mem_bnk_idxs[ddrIdx]];
-	uint64_t                      bank_base = bank.get_base_address();
-	uint64_t                      bank_end  = bank_base + bank.get_size_kb() * 1024;
+	const auto&    bank      = xrt_handle->mem_bnk[ddrIdx];
+	const uint64_t bank_base = bank.base_address;
+	const uint64_t bank_end  = bank_base + bank.size_in_bytes;
 	if (bo_handle->address() < bank_base || bo_handle->address() + size > bank_end)
 	{
 		vart_ml_log(LOG_ERR,
@@ -773,6 +882,7 @@ void* ddr_malloc(void* handle, size_t ddrIdx, size_t size)
 		            ddrIdx,
 		            bank_base,
 		            bank_end);
+		xrt_handle->bo_mutex_map.erase(bo_handle);
 		delete bo_handle;
 		return NULL;
 	}
@@ -784,11 +894,42 @@ void* ddr_malloc(void* handle, size_t ddrIdx, size_t size)
 	return (void*)bo_handle;
 }
 
+void* ddr_import_dma_buf(void* handle, int dma_fd, size_t size)
+{
+	XrtHandle*                  xrt_handle = static_cast<XrtHandle*>(handle);
+	std::lock_guard<std::mutex> lock(xrt_mutex);
+	if (dma_fd < 0 || size == 0)
+		return nullptr;
+
+	try
+	{
+		auto bo = std::make_unique<xrt::bo>(*xrt_handle->device, dma_fd);
+		if (bo->size() < size)
+		{
+			vart_ml_log(LOG_ERR,
+			            "DMA-BUF FD %d has %zu bytes; tensor requires %zu bytes including padding.\n",
+			            dma_fd,
+			            bo->size(),
+			            size);
+			return nullptr;
+		}
+
+		// Keep imports separate from allocations: several BOs can refer to the same backing memory.
+		xrt_handle->imported_bo_map.emplace(bo.get(), bo.get());
+		return bo.release();
+	}
+	catch (const std::exception& ex)
+	{
+		vart_ml_log(LOG_ERR, "Failed to import DMA-BUF FD %d: %s\n", dma_fd, ex.what());
+		return nullptr;
+	}
+}
+
 void* ddr_malloc_sub(void* handle, void* parent_vaddr, size_t offset, size_t size)
 {
 	XrtHandle* xrt_handle = (XrtHandle*)handle;
 
-	std::lock_guard<std::mutex> malloc_mutex_lock(xrt_mutex);
+	std::unique_lock<std::shared_mutex> malloc_mutex_lock(xrt_buffer_mutex);
 
 	std::map<void*, xrt::bo*>::iterator bo_itr = xrt_handle->bo_map.find(parent_vaddr);
 
@@ -805,6 +946,15 @@ void* ddr_malloc_sub(void* handle, void* parent_vaddr, size_t offset, size_t siz
 	try
 	{
 		bo_handle = new xrt::bo(*parent_bo, size, offset);
+		try
+		{
+			xrt_handle->bo_mutex_map.emplace(bo_handle, xrt_handle->bo_mutex_map.at(parent_bo));
+		}
+		catch (...)
+		{
+			delete bo_handle;
+			throw;
+		}
 	}
 	catch (std::exception& ex)
 	{
@@ -812,10 +962,8 @@ void* ddr_malloc_sub(void* handle, void* parent_vaddr, size_t offset, size_t siz
 		return NULL;
 	}
 
-	void* mapped = bo_handle->map();
-
-	// Map sub buffers in a separate map as a sub buffer with offset 0 will overwrite its parent entry.
-	xrt_handle->sub_bo_map[mapped] = bo_handle;
+	// Multiple views can share a mapping; register each by its unique object pointer.
+	xrt_handle->sub_bo_map[bo_handle] = bo_handle;
 
 	return (void*)bo_handle;
 }
@@ -824,13 +972,22 @@ void ddr_free(void* handle, void* ddr_vaddr)
 {
 	XrtHandle* xrt_handle = (XrtHandle*)handle;
 
-	std::lock_guard<std::mutex> free_mutex_lock(xrt_mutex);
+	std::unique_lock<std::shared_mutex> free_mutex_lock(xrt_buffer_mutex);
 
 	std::map<void*, xrt::bo*>::iterator bo_itr;
 
-	// Search ddr_vaddr in sub_bo_map first as free is always called for sub bo first.
+	// Imported BOs are owned by identity, even when they share an allocation's mapping.
+	if ((bo_itr = xrt_handle->imported_bo_map.find(ddr_vaddr)) != xrt_handle->imported_bo_map.end())
+	{
+		delete bo_itr->second;
+		xrt_handle->imported_bo_map.erase(bo_itr);
+		return;
+	}
+
+	// Sub-buffers are freed by object identity; parents are freed by mapped address.
 	if ((bo_itr = xrt_handle->sub_bo_map.find(ddr_vaddr)) != xrt_handle->sub_bo_map.end())
 	{
+		xrt_handle->bo_mutex_map.erase(bo_itr->second);
 		delete bo_itr->second;
 
 		xrt_handle->sub_bo_map.erase(bo_itr);
@@ -845,73 +1002,102 @@ void ddr_free(void* handle, void* ddr_vaddr)
 			xrt_handle->bo_ddr_map.erase(d_itr);
 		}
 
+		xrt_handle->bo_mutex_map.erase(bo_itr->second);
 		delete bo_itr->second;
 
 		xrt_handle->bo_map.erase(bo_itr);
 	}
 }
 
+// Caller holds xrt_mutex. Normal BOs use coherent/uncached mappings on
+// embedded ZOCL and need no cache maintenance. Imported device-DDR BOs can
+// hang in the redundant sync ioctl; preserve sync for all other BO flags.
+static void sync_ddr_bo(xrt::bo* bo, xclBOSyncDirection direction)
+{
+	if ((l_family == ZYNQ || l_family == VERSAL) && bo->get_flags() == xrt::bo::flags::normal)
+		return;
+
+	bo->sync(direction);
+}
+
 void ddr_sync_to_device(void* handle, void* buffer)
 {
-	(void)handle;
-	xrt::bo* bo = static_cast<xrt::bo*>(buffer);
-	bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+	std::shared_lock<std::shared_mutex> lock(xrt_buffer_mutex);
+	xrt::bo*                            bo = static_cast<xrt::bo*>(buffer);
+	std::lock_guard<std::mutex>         buffer_lock(get_bo_mutex((XrtHandle*)handle, bo));
+	sync_ddr_bo(static_cast<xrt::bo*>(buffer), XCL_BO_SYNC_BO_TO_DEVICE);
 }
 
 void ddr_sync_from_device(void* handle, void* buffer)
 {
-	(void)handle;
-	xrt::bo* bo = static_cast<xrt::bo*>(buffer);
-	bo->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+	std::shared_lock<std::shared_mutex> lock(xrt_buffer_mutex);
+	xrt::bo*                            bo = static_cast<xrt::bo*>(buffer);
+	std::lock_guard<std::mutex>         buffer_lock(get_bo_mutex((XrtHandle*)handle, bo));
+	sync_ddr_bo(static_cast<xrt::bo*>(buffer), XCL_BO_SYNC_BO_FROM_DEVICE);
 }
 
 int ddr_export_buffer(void* handle, void* buffer)
 {
-	(void)handle;
-	xrt::bo* bo = static_cast<xrt::bo*>(buffer);
+	std::shared_lock<std::shared_mutex> lock(xrt_buffer_mutex);
+	xrt::bo*                            bo = static_cast<xrt::bo*>(buffer);
+	std::lock_guard<std::mutex>         buffer_lock(get_bo_mutex((XrtHandle*)handle, bo));
 	return bo->export_buffer();
 }
 
 uint64_t get_phy_addr(void* handle, void* ddr_vaddr)
 {
-	xrt::bo* bo_handle = get_bo_or_sub((XrtHandle*)handle, ddr_vaddr);
+	std::shared_lock<std::shared_mutex> lock(xrt_buffer_mutex);
+	xrt::bo*                            bo_handle = get_bo_or_sub((XrtHandle*)handle, ddr_vaddr);
 	if (bo_handle != nullptr)
+	{
+		std::lock_guard<std::mutex> buffer_lock(get_bo_mutex((XrtHandle*)handle, bo_handle));
 		return bo_handle->address();
+	}
 
 	xrt::bo* user_bo_ptr = static_cast<xrt::bo*>(ddr_vaddr);
 
+	std::lock_guard<std::mutex> buffer_lock(get_bo_mutex((XrtHandle*)handle, user_bo_ptr));
 	return user_bo_ptr->address();
 }
 
 void* get_vaddr(void* handle, void* ddr_vaddr)
 {
 	if (ddr_vaddr == nullptr)
-		return ddr_vaddr;
+		return nullptr;
 
-	xrt::bo* bo_handle = get_bo_or_sub((XrtHandle*)handle, ddr_vaddr);
-	if (bo_handle == nullptr)
+	std::shared_lock<std::shared_mutex> lock(xrt_buffer_mutex);
+	if (auto* bo = get_bo_or_sub((XrtHandle*)handle, ddr_vaddr))
 	{
-		xrt::bo* user_bo_ptr = static_cast<xrt::bo*>(ddr_vaddr);
-
-		return user_bo_ptr->map();
+		std::lock_guard<std::mutex> buffer_lock(get_bo_mutex((XrtHandle*)handle, bo));
+		return bo->map();
 	}
 
-	return ddr_vaddr;
+	// Caller-provided XRT buffer objects are not registered in our maps.
+	std::lock_guard<std::mutex> buffer_lock(
+	    get_bo_mutex((XrtHandle*)handle, static_cast<xrt::bo*>(ddr_vaddr)));
+	return static_cast<xrt::bo*>(ddr_vaddr)->map();
 }
 
 void* get_base_vaddr(void* handle, size_t ddrIdx)
 {
-	XrtHandle* xrt_handle = (XrtHandle*)handle;
+	std::shared_lock<std::shared_mutex> lock(xrt_buffer_mutex);
+	XrtHandle*                          xrt_handle = (XrtHandle*)handle;
 
 	size_t memBase = get_extmemBaseAddr(xrt_handle, ddrIdx);
 
 	for (auto& sub_bo : xrt_handle->sub_bo_map)
+	{
+		std::lock_guard<std::mutex> buffer_lock(get_bo_mutex(xrt_handle, sub_bo.second));
 		if (sub_bo.second->address() == memBase)
 			return sub_bo.second->map();
+	}
 
 	for (auto& bo : xrt_handle->bo_map)
+	{
+		std::lock_guard<std::mutex> buffer_lock(get_bo_mutex(xrt_handle, bo.second));
 		if (bo.second->address() == memBase)
 			return bo.second->map();
+	}
 
 	return NULL;
 }
@@ -922,7 +1108,11 @@ int write_ddr(void* handle, struct addr addr, const uint8_t* buf, uint32_t size)
 
 	try
 	{
-		xrt::bo* bo_handle = get_bo_or_sub(xrt_handle, addr.ddr_vaddr);
+		std::shared_lock<std::shared_mutex> lock(xrt_buffer_mutex);
+		xrt::bo*                            bo_handle = get_bo_or_sub(xrt_handle, addr.ddr_vaddr);
+		if (bo_handle == nullptr)
+			return vart_ml_log_err_msg(DEVICE_DDR_RW_FAILURE, "Failed to find BO for DDR write.\n");
+		std::lock_guard<std::mutex> buffer_lock(get_bo_mutex(xrt_handle, bo_handle));
 		bo_handle->write(buf, size, addr.offset);
 	}
 	catch (std::exception& ex)
@@ -939,7 +1129,11 @@ int read_ddr(void* handle, struct addr addr, uint8_t* buf, uint32_t size)
 
 	try
 	{
-		xrt::bo* bo_handle = get_bo_or_sub(xrt_handle, addr.ddr_vaddr);
+		std::shared_lock<std::shared_mutex> lock(xrt_buffer_mutex);
+		xrt::bo*                            bo_handle = get_bo_or_sub(xrt_handle, addr.ddr_vaddr);
+		if (bo_handle == nullptr)
+			return vart_ml_log_err_msg(DEVICE_DDR_RW_FAILURE, "Failed to find BO for DDR read.\n");
+		std::lock_guard<std::mutex> buffer_lock(get_bo_mutex(xrt_handle, bo_handle));
 		bo_handle->read(buf, size, addr.offset);
 	}
 	catch (std::exception& ex)
@@ -954,16 +1148,36 @@ int destroy_ip_context(void* handle)
 {
 	XrtHandle* xrt_handle = (XrtHandle*)handle;
 
+	std::lock_guard<std::mutex>         destroy_mutex_lock(xrt_mutex);
+	std::unique_lock<std::shared_mutex> buffer_lock(xrt_buffer_mutex);
+
+	// Preserve the backend while runners or tensor allocations still depend on it.
+	for (const auto& ip : xrt_handle->ip)
+		if (ip.connect_count != 0)
+			return vart_ml_log_err_msg(vart_ml_error::IO_CONTEXT_IN_USE,
+			                           "Cannot destroy XRT context with active IP connections.\n");
+
+	if (!xrt_handle->bo_map.empty() || !xrt_handle->sub_bo_map.empty()
+	    || !xrt_handle->imported_bo_map.empty())
+		return vart_ml_log_err_msg(vart_ml_error::IO_CONTEXT_IN_USE,
+		                           "Cannot destroy XRT context with live buffer allocations.\n");
+
 	int err = vart_ml_error::SUCCESS;
 
 	for (size_t ip_idx = 0; ip_idx < xrt_handle->ip.size(); ip_idx++)
 		disconnect_ip_helper(xrt_handle->ip[ip_idx]);
+
+	// Destroy sub-buffer objects before the parent buffer objects.
+	for (const auto& [identity, bo] : xrt_handle->sub_bo_map)
+		delete bo;
+	xrt_handle->sub_bo_map.clear();
 
 	// Free all allocated ddr blocks
 	for (std::map<void*, xrt::bo*>::iterator bo_itr = xrt_handle->bo_map.begin();
 	     bo_itr != xrt_handle->bo_map.end();
 	     ++bo_itr)
 	{
+		xrt_handle->bo_mutex_map.erase(bo_itr->second);
 		delete bo_itr->second;
 	}
 
@@ -998,8 +1212,15 @@ unsigned int get_ip_fpga_info_attribute(void* handle, uint32_t ip_idx, char* att
 	if (fpga_info.empty())
 		throw std::runtime_error(vart_ml_error::exception_message(vart_ml_error::CONFIG_MISSING_FPGA_INFO));
 
-	std::string str(attr);
-	return STRINGTOUL(fpga_info[str]);
+	// Preserve zero for attributes absent from older FPGA metadata.
+	if (fpga_info.find(attr) == fpga_info.end())
+		return 0;
+
+	uint32_t  value;
+	const int err = get_fpga_info_uint32(fpga_info, attr, value);
+	if (err)
+		throw std::runtime_error(vart_ml_error::exception_message(err));
+	return value;
 }
 
 char* get_boardname(void* handle, uint32_t ip_idx)
@@ -1022,9 +1243,7 @@ size_t get_extmemlen(void* handle, size_t extmemIdx)
 
 	XrtHandle* xrt_handle = (XrtHandle*)handle;
 
-	std::vector<xrt::xclbin::mem> mem_lists = xrt_handle->xclbin_handle->get_mems();
-
-	return mem_lists[xrt_handle->mem_bnk_idxs[extmemIdx]].get_size_kb() * 1024;
+	return xrt_handle->mem_bnk[extmemIdx].size_in_bytes;
 }
 
 size_t get_ddr_free_bytes(void* handle, size_t ddrIdx)
@@ -1032,20 +1251,16 @@ size_t get_ddr_free_bytes(void* handle, size_t ddrIdx)
 	if (!is_peripheral_ready)
 		throw std::runtime_error(vart_ml_error::exception_message(vart_ml_error::CONFIG_MISSING_PERIPHERALS));
 
-	XrtHandle*                    xrt_handle = (XrtHandle*)handle;
-	std::vector<xrt::xclbin::mem> mem_lists  = xrt_handle->xclbin_handle->get_mems();
-	const xrt::xclbin::mem&       bank       = mem_lists[xrt_handle->mem_bnk_idxs[ddrIdx]];
-	uint64_t                      bank_base  = bank.get_base_address();
-	uint64_t                      bank_end   = bank_base + bank.get_size_kb() * 1024;
+	XrtHandle* xrt_handle = (XrtHandle*)handle;
 
-	std::lock_guard<std::mutex>       lock(xrt_mutex);
-	const std::map<uint64_t, size_t>& addr_map   = xrt_handle->bo_addr_map[ddrIdx];
-	size_t                            used_bytes = 0;
+	std::shared_lock<std::shared_mutex> lock(xrt_buffer_mutex);
+	const std::map<uint64_t, size_t>&   addr_map   = xrt_handle->bo_addr_map[ddrIdx];
+	size_t                              used_bytes = 0;
 
 	for (const auto& entry : addr_map)
 		used_bytes += entry.second;
 
-	return (bank_end - bank_base) - used_bytes;
+	return xrt_handle->mem_bnk[ddrIdx].size_in_bytes - used_bytes;
 }
 
 size_t get_nbddrs(void* handle)
@@ -1053,7 +1268,7 @@ size_t get_nbddrs(void* handle)
 	if (!is_peripheral_ready)
 		throw std::runtime_error(vart_ml_error::exception_message(vart_ml_error::CONFIG_MISSING_PERIPHERALS));
 
-	return ((XrtHandle*)handle)->mem_bnk_idxs.size();
+	return ((XrtHandle*)handle)->mem_bnk.size();
 }
 
 size_t get_nbextmems(void* handle)
@@ -1061,7 +1276,7 @@ size_t get_nbextmems(void* handle)
 	if (!is_peripheral_ready)
 		throw std::runtime_error(vart_ml_error::exception_message(vart_ml_error::CONFIG_MISSING_PERIPHERALS));
 
-	return ((XrtHandle*)handle)->mem_bnk_idxs.size();
+	return ((XrtHandle*)handle)->mem_bnk.size();
 }
 
 size_t get_extmemBaseAddr(void* handle, size_t extmemIdx)
@@ -1071,9 +1286,7 @@ size_t get_extmemBaseAddr(void* handle, size_t extmemIdx)
 
 	XrtHandle* xrt_handle = (XrtHandle*)handle;
 
-	std::vector<xrt::xclbin::mem> mem_lists = xrt_handle->xclbin_handle->get_mems();
-
-	return mem_lists[xrt_handle->mem_bnk_idxs[extmemIdx]].get_base_address();
+	return xrt_handle->mem_bnk[extmemIdx].base_address;
 }
 
 int get_fpgafamily(void* handle, enum FpgaFamily* family)
@@ -1286,6 +1499,14 @@ void ddr_sync_from_device(void* handle, void* buffer)
 {
 	(void)handle;
 	(void)buffer;
+}
+
+void* ddr_import_dma_buf(void* handle, int dma_fd, size_t size)
+{
+	(void)handle;
+	(void)dma_fd;
+	(void)size;
+	return nullptr;
 }
 
 int ddr_export_buffer(void* handle, void* buffer)

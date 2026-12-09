@@ -54,4 +54,3 @@ install: install-onnx-lib
 
 install-onnx-lib:
 	install -D $(ONNX_TARGET) $(DESTDIR)$(PREFIX)/lib/$(ONNX_LIB)
-	install -D onnx_runner/onnx_runner.h $(DESTDIR)$(PREFIX)/include/onnx_runner/onnx_runner.h

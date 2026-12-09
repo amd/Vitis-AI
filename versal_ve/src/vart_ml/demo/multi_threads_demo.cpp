@@ -1,7 +1,7 @@
 /**
  * @file multi_threads_demo.cpp
  *
- * @copyright Copyright 2024 Advanced Micro Devices Inc.
+ * @copyright Copyright 2026 Advanced Micro Devices Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,51 +17,283 @@
  */
 
 #include <chrono>
+#include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
 #include <opencv2/opencv.hpp>
 
 #include "common.h"
+#include "io/io.h"
 #include "utils/log.h"
 #include "vart_ml_runner/vart_runner_factory.hpp"
 
-int run(std::shared_ptr<vart::Runner>                           runner,
-        size_t                                                  nbBatches,
-        std::vector<std::vector<std::vector<vart::NpuTensor>>>& runInputTensors,
-        std::vector<std::vector<std::vector<vart::NpuTensor>>>& runOutputTensors,
-        std::chrono::duration<double>&                          elapsed_s)
+struct run_result
 {
+	int                                          status = EXIT_FAILURE;
+	std::string                                  model_name;
+	std::chrono::duration<double>                elapsed;
+	std::vector<std::vector<std::vector<float>>> results;
+};
+
+/* Allocate @p size bytes with an upfront memory availability check. */
+static void* safe_alloc(size_t size, std::string& err_msg)
+{
+	static std::mutex           alloc_mutex;
+	std::lock_guard<std::mutex> lock(alloc_mutex);
+
+	size_t avail = std::min(get_mem_available_bytes(), get_commit_headroom_bytes());
+	if (size > avail)
+	{
+		err_msg = "not enough memory: need " + std::to_string(size >> 20) + " MB, only "
+		          + std::to_string(avail >> 20) + " MB available";
+		return nullptr;
+	}
+
+	void* buf = std::malloc(size);
+	if (buf == nullptr)
+	{
+		err_msg = "malloc failed: " + std::string(std::strerror(errno));
+		return nullptr;
+	}
+
+	return buf;
+}
+
+void run(struct options&                            options,
+         std::unordered_map<std::string, std::any>& runner_options,
+         size_t                                     runner_idx,
+         bool                                       use_dummy_image,
+         struct run_result&                         run_result)
+{
+	int              err;
 	vart::StatusCode status = vart::StatusCode::SUCCESS;
 
-	elapsed_s        = std::chrono::duration<double>(0);
-	const auto start = std::chrono::high_resolution_clock::now();
+	/* Create VART ML Runner. */
+	std::shared_ptr<vart::Runner> runner = vart::RunnerFactory::create_runner(
+	    vart::RunnerType::VAIML, options.snapshots[runner_idx], runner_options);
+
+	run_result.model_name = std::any_cast<std::string>(runner->get_property("model_name"));
+
+	err = read_images_options(options, runner->get_batch_size(vart::TensorDirection::INPUT));
+	if (err)
+	{
+		run_result.status = err;
+		return;
+	}
+
+	/* Number of batches needed. */
+	size_t nbBatches = (options.nbImages + options.batchSize - 1) / options.batchSize;
+
+	/* Configure ddr list for physical input and output buffers */
+	std::vector<uint8_t> ddr_in_list  = options.ddr_in_list[runner_idx];
+	std::vector<uint8_t> ddr_out_list = options.ddr_out_list[runner_idx];
+	err                               = configure_ddr_lists(runner, ddr_in_list, ddr_out_list);
+	if (err)
+	{
+		run_result.status = err;
+		return;
+	}
+
+	/* Get in/out tensors info. */
+	std::vector<vart::NpuTensorInfo> inputTensors = runner->get_tensors_info(
+	    vart::TensorDirection::INPUT, options.in_isNative ? vart::TensorType::HW : vart::TensorType::CPU);
+	std::vector<vart::NpuTensorInfo> outputTensors = runner->get_tensors_info(
+	    vart::TensorDirection::OUTPUT, options.out_isNative ? vart::TensorType::HW : vart::TensorType::CPU);
+
+	/* Get in/out tensor size */
+	size_t inputCnt  = runner->get_num_input_tensors();
+	size_t outputCnt = runner->get_num_output_tensors();
+
+	/* Prepare the quantization parameters */
+	std::vector<float> quant_coeff_in;
+	for (size_t i = 0; i < inputCnt; i++)
+		quant_coeff_in.push_back(runner->get_quant_parameters(inputTensors[i].name).scale);
+
+	/* Keep CPU buffers alive until their tensors are destroyed, including on failure. */
+	std::vector<std::unique_ptr<void, decltype(&std::free)>> cpu_buffers;
+
+	/* Prepare run tensors [nb runners][nb batches][batch size][nb inputs/outputs]. */
+	std::vector<std::vector<std::vector<vart::NpuTensor>>> runInputTensors(nbBatches);
+	std::vector<std::vector<std::vector<vart::NpuTensor>>> runOutputTensors(nbBatches);
+	for (size_t n = 0; n < nbBatches; n++)
+	{
+		size_t batchSize_curr = options.batchSize;
+		if ((n + 1) * options.batchSize > options.nbImages)
+			batchSize_curr = options.nbImages - n * options.batchSize;
+
+		runInputTensors[n].resize(batchSize_curr);
+		runOutputTensors[n].resize(batchSize_curr);
+
+		for (size_t b = 0; b < batchSize_curr; b++)
+		{
+			/* Initialize the input buffers. */
+			for (size_t i = 0; i < inputCnt; i++)
+			{
+				if (options.in_isNative)
+				{
+					/* In ultrascale, sample buffers of a same batch must be contiguous in memory. */
+					if (options.fpga_arch == "ultrascale")
+					{
+						/* This helper fills every sample in the batch. */
+						if (b == 0)
+						{
+							err = allocate_ultrascale_batch_tensors(options,
+							                                        runner,
+							                                        inputTensors[i],
+							                                        batchSize_curr,
+							                                        runInputTensors[n],
+							                                        "input");
+
+							if (err)
+							{
+								run_result.status = err;
+								return;
+							}
+						}
+					}
+					else
+					{
+						/* The performance are better when the load is shared between the DDRs */
+						runInputTensors[n][b].push_back(runner->allocate_npu_tensor(
+						    inputTensors[i], ddr_in_list[(b + i) % ddr_in_list.size()]));
+					}
+				}
+				else
+				{
+					std::string err_msg;
+					auto*       buf = safe_alloc(inputTensors[i].allocation_size_in_bytes, err_msg);
+					if (buf == nullptr)
+					{
+						run_result.status = vart_ml_log_err_msg(vart_ml_error::DEVICE_DDR_MALLOC_FAILURE,
+						                                        "Input tensor alloc failed: %s\n",
+						                                        err_msg.c_str());
+						return;
+					}
+
+					std::unique_ptr<void, decltype(&std::free)> buffer(buf, &std::free);
+					cpu_buffers.push_back(std::move(buffer));
+
+					runInputTensors[n][b].push_back(
+					    vart::NpuTensor(inputTensors[i], buf, vart::MemoryType::USER_POINTER_CMA));
+				}
+			}
+
+			/* Initialize the output buffers. */
+			for (size_t i = 0; i < outputCnt; i++)
+			{
+				if (options.out_isNative)
+				{
+					/* In ultrascale, sample buffers of a same batch must be contiguous in memory. */
+					if (options.fpga_arch == "ultrascale")
+					{
+						/* This helper fills every sample in the batch. */
+						if (b == 0)
+						{
+							err = allocate_ultrascale_batch_tensors(options,
+							                                        runner,
+							                                        outputTensors[i],
+							                                        batchSize_curr,
+							                                        runOutputTensors[n],
+							                                        "output");
+
+							if (err)
+							{
+								run_result.status = err;
+								return;
+							}
+						}
+					}
+					else
+					{
+						/* The performance are better when the load is shared between the DDRs */
+						runOutputTensors[n][b].push_back(runner->allocate_npu_tensor(
+						    outputTensors[i], ddr_out_list[(b + i) % ddr_out_list.size()]));
+					}
+				}
+				else
+				{
+					std::string err_msg;
+					auto*       buf = safe_alloc(outputTensors[i].allocation_size_in_bytes, err_msg);
+					if (buf == nullptr)
+					{
+						run_result.status = vart_ml_log_err_msg(vart_ml_error::DEVICE_DDR_MALLOC_FAILURE,
+						                                        "Output tensor alloc failed: %s\n",
+						                                        err_msg.c_str());
+						return;
+					}
+
+					std::unique_ptr<void, decltype(&std::free)> buffer(buf, &std::free);
+					cpu_buffers.push_back(std::move(buffer));
+
+					runOutputTensors[n][b].push_back(
+					    vart::NpuTensor(outputTensors[i], buf, vart::MemoryType::USER_POINTER_CMA));
+				}
+			}
+		}
+
+		/* If no images were given, fill the input tensor with random data. */
+		if (use_dummy_image)
+			fill_dummy_buffers(runInputTensors[n]);
+		else
+		{
+			err = preprocess_batch(options, runInputTensors[n], n * options.batchSize, quant_coeff_in);
+			if (err)
+			{
+				run_result.status = err;
+				return;
+			}
+		}
+	}
+
+	run_result.elapsed = std::chrono::duration<double>(0);
+	const auto start   = std::chrono::high_resolution_clock::now();
 
 	for (size_t n = 0; n < nbBatches; n++)
 	{
 		status = runner->execute(runInputTensors[n], runOutputTensors[n]);
 		if (status != vart::StatusCode::SUCCESS)
 		{
-			std::cout << red << "[TEST_ERROR] "
-			          << std::any_cast<std::string>(runner->get_property("model_name"))
-			          << " failed during execute." << reset << std::endl;
-			return static_cast<int>(status);
+			std::cout << red << "[TEST_ERROR] " << run_result.model_name << " failed during execute." << reset
+			          << std::endl;
+			{
+				run_result.status = static_cast<int>(status);
+				return;
+			}
 		}
 	}
 
-	const auto curr = std::chrono::high_resolution_clock::now();
-	elapsed_s       = std::chrono::duration<double>(curr - start);
+	const auto curr    = std::chrono::high_resolution_clock::now();
+	run_result.elapsed = std::chrono::duration<double>(curr - start);
 
-	return static_cast<int>(status);
+	/* If needed, accumulate results in run_result. */
+	bool check_accuracy = !use_dummy_image && !options.categories.empty() && !options.gold.empty();
+	if (check_accuracy)
+	{
+		run_result.results.resize(nbBatches);
+		for (size_t n = 0; n < nbBatches; n++)
+		{
+			err = unquantize_tensors_buffers(
+			    runner, runOutputTensors[n], outputTensors, !options.useOnnxSubgraphs, run_result.results[n]);
+			if (err)
+			{
+				run_result.status = err;
+				return;
+			}
+		}
+	}
+
+	run_result.status = static_cast<int>(status);
 }
 
 int main(int argc, char* argv[])
 {
-	struct options options;
-
 	/* Use current time as seed for random generator. */
 	std::srand(std::time({}));
 
@@ -74,7 +306,8 @@ int main(int argc, char* argv[])
 	opts.push_back({ "fpgaArch", required_argument, nullptr, OPT_FPGA_ARCH });
 	opts.push_back({ nullptr, 0, nullptr, 0 });
 
-	int err = read_options(argc, argv, options, opts.data(), /*multi_snapshot=*/true);
+	struct options options;
+	int            err = read_options(argc, argv, options, opts.data(), /*multi_snapshot=*/true);
 	if (err)
 		return err;
 
@@ -93,8 +326,6 @@ int main(int argc, char* argv[])
 		use_dummy_image                   = false;
 	}
 
-	bool check_accuracy = !use_dummy_image && !options.categories.empty() && !options.gold.empty();
-
 	/* If only one snapshot path was provided, duplicate it so it runs in two threads. */
 	if (options.snapshots.size() == 1)
 	{
@@ -103,272 +334,79 @@ int main(int argc, char* argv[])
 		options.ddr_out_list.resize(options.snapshots.size());
 	}
 
-	/* Create VART ML Runners. */
-	std::vector<std::shared_ptr<vart::Runner>> runners;
-	for (const auto& path : options.snapshots)
-		runners.push_back(vart::RunnerFactory::create_runner(vart::RunnerType::VAIML, path, runner_options));
+	/* Some options needs runner information which differs depending on the snapshot. */
+	std::vector<struct options> per_runner_options(options.snapshots.size(), options);
 
-	auto min_batch_size = get_min_or_max_batch_size(false, runners);
-	err                 = read_images_options(options, min_batch_size);
-	if (err)
-		return err;
+	std::vector<struct run_result> run_results(options.snapshots.size());
 
-	/* Number of batches needed. */
-	size_t nbBatches = (options.nbImages + options.batchSize - 1) / options.batchSize;
-
-	std::vector<std::vector<vart::NpuTensorInfo>> inputTensors(runners.size());
-	std::vector<size_t>                           inputCnt(runners.size());
-	std::vector<std::vector<vart::NpuTensorInfo>> outputTensors(runners.size());
-	std::vector<size_t>                           outputCnt(runners.size());
-
-	/* DDR list for inputs and outputs buffer, only used if native or physical native are enable. */
-	auto ddr_in_list  = options.ddr_in_list;
-	auto ddr_out_list = options.ddr_out_list;
-
-	/* Prepare the quantization parameters */
-	std::vector<std::vector<float>> quant_coeff_in(runners.size());
-
-	/* Prepare run tensors [nb runners][nb batches][batch size][nb inputs/outputs]. */
-	std::vector<std::vector<std::vector<std::vector<vart::NpuTensor>>>> runInputTensors(runners.size());
-	std::vector<std::vector<std::vector<std::vector<vart::NpuTensor>>>> runOutputTensors(runners.size());
-
-	/* Pass 1: configure DDR lists, collect tensor info, and accumulate budget across all runners. */
-	size_t                    needed_heap  = 0;
-	size_t                    onnx_scratch = 0;
-	std::map<uint8_t, size_t> needed_ddr_all;
-	std::map<uint8_t, size_t> needed_ddr_fly;
-
-	for (size_t m = 0; m < runners.size(); m++)
+	/* Start threads; each worker records its outcome in run_results. */
+	std::vector<std::thread> threads;
+	threads.reserve(options.snapshots.size());
+	try
 	{
-		/* Configure ddr list for physical input and output buffers */
-		err = configure_ddr_lists(runners[m], ddr_in_list[m], ddr_out_list[m]);
-		if (err)
-			return err;
-
-		/* Get in/out tensors info. */
-		inputTensors[m] = runners[m]->get_tensors_info(
-		    vart::TensorDirection::INPUT, options.in_isNative ? vart::TensorType::HW : vart::TensorType::CPU);
-		outputTensors[m] =
-		    runners[m]->get_tensors_info(vart::TensorDirection::OUTPUT,
-		                                 options.out_isNative ? vart::TensorType::HW : vart::TensorType::CPU);
-
-		/* Get in/out tensor size */
-		inputCnt[m]  = runners[m]->get_num_input_tensors();
-		outputCnt[m] = runners[m]->get_num_output_tensors();
-
-		/* Get the quantization parameters */
-		for (size_t i = 0; i < inputCnt[m]; i++)
-			quant_coeff_in[m].push_back(runners[m]->get_quant_parameters(inputTensors[m][i].name).scale);
-
-		/* Accumulate CMA (heap) budget across runners */
-		if (!options.in_isNative || !options.out_isNative)
-		{
-			size_t bytes_per_input = 0;
-			if (!options.in_isNative)
-				for (const auto& t : inputTensors[m])
-					bytes_per_input += t.size_in_bytes;
-			size_t bytes_per_output = 0;
-			if (!options.out_isNative)
-				for (const auto& t : outputTensors[m])
-					bytes_per_output += t.size_in_bytes;
-
-			needed_heap += nbBatches * options.batchSize * (bytes_per_input + bytes_per_output);
-			onnx_scratch += std::any_cast<size_t>(runners[m]->get_property("onnx_scratch_bytes"));
-		}
-
-		/* Accumulate NPU DDR budget across runners */
-		if (options.in_isNative || options.out_isNative)
-		{
-			if (options.in_isNative)
-			{
-				auto in = compute_npu_ddr_needed_per_bank(
-				    inputTensors[m], ddr_in_list[m], nbBatches, options.batchSize, options.nbImages);
-				for (const auto& [bank, bytes] : in)
-					needed_ddr_all[bank] += bytes;
-			}
-			if (options.out_isNative)
-			{
-				auto out = compute_npu_ddr_needed_per_bank(
-				    outputTensors[m], ddr_out_list[m], nbBatches, options.batchSize, options.nbImages);
-				for (const auto& [bank, bytes] : out)
-					needed_ddr_all[bank] += bytes;
-			}
-		}
+		for (size_t i = 0; i < options.snapshots.size(); i++)
+			threads.emplace_back(run,
+			                     std::ref(per_runner_options[i]),
+			                     std::ref(runner_options),
+			                     i,
+			                     use_dummy_image,
+			                     std::ref(run_results[i]));
 	}
-
-	/* Single budget check across all runners combined.
-	 * multi_threads_demo has no on-the-fly fallback: treat any shortfall as fatal. */
-	int inbuf_alloc_fail = false;
-
-	if (!options.in_isNative || !options.out_isNative)
+	catch (const std::exception& e)
 	{
-		err = check_mem_budget(needed_heap, needed_heap, onnx_scratch, nbBatches, inbuf_alloc_fail);
-		if (err || inbuf_alloc_fail)
-			return err ? err
-			           : vart_ml_log_err_msg(vart_ml_error::DEVICE_DDR_MALLOC_FAILURE,
-			                                 "Not enough memory to pre-allocate all batches for "
-			                                 "multi-threaded run.\n");
+		for (auto& t : threads)
+			t.join();
+		std::cerr << "[TEST_ERROR] Failed to start worker threads: " << e.what() << std::endl;
+		return EXIT_FAILURE;
 	}
-
-	if (options.in_isNative || options.out_isNative)
-	{
-		err = check_npu_ddr_budget(needed_ddr_all, needed_ddr_all, runners[0], nbBatches, inbuf_alloc_fail);
-		if (err || inbuf_alloc_fail)
-			return err ? err
-			           : vart_ml_log_err_msg(vart_ml_error::DEVICE_DDR_MALLOC_FAILURE,
-			                                 "Not enough NPU DDR to pre-allocate all batches for "
-			                                 "multi-threaded run.\n");
-	}
-
-	/* Pass 2: allocate and preprocess buffers for each runner. */
-	for (size_t m = 0; m < runners.size(); m++)
-	{
-		runInputTensors[m].resize(nbBatches);
-		runOutputTensors[m].resize(nbBatches);
-		for (size_t n = 0; n < nbBatches; n++)
-		{
-			size_t batchSize_curr = options.batchSize;
-			if ((n + 1) * options.batchSize > options.nbImages)
-				batchSize_curr = options.nbImages - n * options.batchSize;
-
-			runInputTensors[m][n].resize(batchSize_curr);
-			runOutputTensors[m][n].resize(batchSize_curr);
-
-			for (size_t b = 0; b < batchSize_curr; b++)
-			{
-				/* Initialize the input buffers. */
-				for (size_t i = 0; i < inputCnt[m]; i++)
-				{
-					if (options.in_isNative)
-					{
-						/* In ultrascale, sample buffers of a same batch must be contiguous in memory. */
-						if (options.fpga_arch == "ultrascale")
-						{
-							err = allocate_ultrascale_batch_tensors(options,
-							                                        runners[m],
-							                                        inputTensors[m][i],
-							                                        batchSize_curr,
-							                                        runInputTensors[m][n],
-							                                        "input");
-
-							if (err)
-								return err;
-						}
-						else
-						{
-							/* The performance are better when the load is shared between the DDRs */
-							runInputTensors[m][n][b].push_back(std::move(runners[m]->allocate_npu_tensor(
-							    inputTensors[m][i], ddr_in_list[m][(b + i) % ddr_in_list.size()])));
-						}
-					}
-					else
-					{
-						auto* buf = std::malloc(inputTensors[m][i].size_in_bytes);
-						runInputTensors[m][n][b].push_back(
-						    vart::NpuTensor(inputTensors[m][i], buf, vart::MemoryType::USER_POINTER_CMA));
-					}
-				}
-
-				/* Initialize the output buffers. */
-				for (size_t i = 0; i < outputCnt[m]; i++)
-				{
-					if (options.out_isNative)
-					{
-						/* In ultrascale, sample buffers of a same batch must be contiguous in memory. */
-						if (options.fpga_arch == "ultrascale")
-						{
-							allocate_ultrascale_batch_tensors(options,
-							                                  runners[m],
-							                                  outputTensors[m][i],
-							                                  batchSize_curr,
-							                                  runOutputTensors[m][n],
-							                                  "output");
-
-							if (err)
-								return err;
-						}
-						else
-						{
-							/* The performance are better when the load is shared between the DDRs */
-							runOutputTensors[m][n][b].push_back(std::move(runners[m]->allocate_npu_tensor(
-							    outputTensors[m][i], ddr_out_list[m][(b + i) % ddr_in_list.size()])));
-						}
-					}
-					else
-					{
-						auto* buf = std::malloc(outputTensors[m][i].size_in_bytes);
-						runOutputTensors[m][n][b].push_back(
-						    vart::NpuTensor(outputTensors[m][i], buf, vart::MemoryType::USER_POINTER_CMA));
-					}
-				}
-			}
-
-			/* If no images were given, fill the input tensor with random data. */
-			if (use_dummy_image)
-				fill_dummy_buffers(runInputTensors[m][n]);
-			else
-			{
-				int err = preprocess_batch(options, runInputTensors[m][n], n, quant_coeff_in[m]);
-				if (err)
-					return err;
-			}
-		}
-	}
-
-	/* Start threads. */
-	std::vector<std::thread>                   threads;
-	std::vector<std::chrono::duration<double>> elapsed_s(runners.size());
-	for (size_t m = 0; m < runners.size(); m++)
-		threads.push_back(std::thread(run,
-		                              runners[m],
-		                              nbBatches,
-		                              std::ref(runInputTensors[m]),
-		                              std::ref(runOutputTensors[m]),
-		                              std::ref(elapsed_s[m])));
 
 	for (auto& t : threads)
 		t.join();
 
-	for (size_t m = 0; m < runners.size(); m++)
+	int thread_error = 0;
+	for (size_t i = 0; i < run_results.size(); i++)
 	{
-		/* If needed, compare gold and display accuracy. */
-		if (check_accuracy)
+		if (run_results[i].status == 0)
+			continue;
+
+		std::cerr << "[TEST_ERROR] Snapshot " << i << " (" << options.snapshots[i] << ") failed with status "
+		          << run_results[i].status;
+		std::cerr << std::endl;
+		if (thread_error == 0)
+			thread_error = run_results[i].status;
+	}
+	if (thread_error != 0)
+		return thread_error;
+
+	/* If needed, compare gold and display accuracy. */
+	bool check_accuracy = !use_dummy_image && !options.categories.empty() && !options.gold.empty();
+	if (check_accuracy)
+	{
+		for (size_t i = 0; i < run_results.size(); i++)
 		{
-			size_t nbComparedImages = options.nbImages;
-			float  accuracy[2]      = { 0, 0 };
+			size_t nbBatches = (per_runner_options[i].nbImages + per_runner_options[i].batchSize - 1)
+			                   / per_runner_options[i].batchSize;
+
+			size_t                  nbComparedImages = per_runner_options[i].nbImages;
+			std::pair<float, float> accuracy{ 0, 0 };
 
 			for (size_t n = 0; n < nbBatches; n++)
-			{
-				std::vector<std::vector<float>> results;
-
-				err = unquantize_tensors_buffers(
-				    runners[m], runOutputTensors[m][n], outputTensors[m], !options.useOnnxSubgraphs, results);
-				if (err)
-					return err;
-
-				compare_gold(options,
-				             n,
-				             results,
+				compare_gold(per_runner_options[i],
+				             n * per_runner_options[i].batchSize,
+				             run_results[i].results[n],
 				             nbComparedImages,
 				             accuracy,
-				             std::any_cast<std::string>(runners[m]->get_property("model_name")));
-			}
+				             run_results[i].model_name);
 
 			if (nbComparedImages > 0)
-				print_accuracy_summary(std::any_cast<std::string>(runners[m]->get_property("model_name")),
-				                       accuracy,
-				                       nbComparedImages);
+				print_accuracy_summary(run_results[i].model_name, accuracy, nbComparedImages);
 		}
-
-		std::cout << "[AMD] [" << std::any_cast<std::string>(runners[m]->get_property("model_name")) << "] "
-		          << options.nbImages / elapsed_s[m].count() << " imgs/s (" << options.nbImages << " images)"
-		          << std::endl;
 	}
 
-	if (!options.in_isNative)
-		free_tensor_buffers(runInputTensors);
-	if (!options.out_isNative)
-		free_tensor_buffers(runOutputTensors);
+	for (size_t i = 0; i < run_results.size(); i++)
+		std::cout << "[AMD] [" << run_results[i].model_name << "] "
+		          << per_runner_options[i].nbImages / run_results[i].elapsed.count() << " imgs/s ("
+		          << per_runner_options[i].nbImages << " images)" << std::endl;
 
 	return 0;
 }

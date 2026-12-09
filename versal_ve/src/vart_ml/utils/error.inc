@@ -114,3 +114,5 @@ ERROR(BAD_ADDRESS                            , "Invalid address")               
 /* XRT ERRORS */
 ERROR(XCLBIN_FILE_ERROR                      , "Error while accessing the xclbin file.")                        ,
 ERROR(XRT_INTERRUPT_ERROR                    , "issue with XRT interrupt.")                                     ,
+/* IO ERRORS */
+ERROR(IO_CONTEXT_IN_USE                      , "IO context has active connections or buffer allocations.")      ,

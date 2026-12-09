@@ -16,8 +16,8 @@
  * limitations under the License.
  */
 
-#include <cstring>
 #include <fstream>
+#include <sys/stat.h>
 
 #include "io/io.h"
 #include "npu_runner.h"
@@ -30,7 +30,7 @@
  */
 static int npu_prepare_mctrl_mem_config(struct npu_snapshot* snap)
 {
-	if (snap->arch == FpgaArchitecture::AIEML_V1C)
+	if (snap->arch == FpgaArchitecture::AIEML_V1C || snap->arch == FpgaArchitecture::AIEML_V2A)
 	{
 		snap->ctrl_reg_config.emplace_back();
 		auto& pair  = snap->ctrl_reg_config.back();
@@ -68,29 +68,25 @@ int npu_run_snapshot(npu_snapshot_t* snap)
 		return vart_ml_error::SUCCESS;
 	}
 
-	std::ifstream snapshot(snap->path + "/snapshot.dump.config", std::ios::in | std::ios::binary);
-	if (!snapshot.is_open())
-		return vart_ml_log_err_msg(vart_ml_error::FILE_ACCESS_OPEN_FAILURE,
-		                           "Failed opening snapshot file %s.\n",
-		                           (snap->path + "/snapshot.dump.config").c_str());
-
-	char magic_bytes[5];
-	snapshot.read(reinterpret_cast<char*>(&magic_bytes), sizeof(magic_bytes));
-
 	int err;
-	// Check the magic bytes at the beginning if the file.
-	if (strncmp(magic_bytes, "#BIN\n", 5) == 0)
+
+	struct stat st;
+	// The SRV file is created for binary snapshots even when DDR0 is unused.
+	std::string srv_path = snap->path + "/snapshot.dump.srv.bin";
+	if (stat(srv_path.c_str(), &st) == 0)
 	{
-		err = npu_run_snapshot_bin(snap, snapshot);
+		vart_ml_log(LOG_DBG, "[VART] Per-DDR binary snapshot detected\n");
+		err = npu_run_snapshot_bin(snap);
 		if (err)
 			return err;
 	}
 	else
 	{
-		// If there is no TXT magic bytes, it is an older snapshot. Set the cursor at the beginning of the
-		// file for retro compatibility.
-		if (strncmp(magic_bytes, "#TXT\n", 5) != 0)
-			snapshot.seekg(0);
+		std::ifstream snapshot(snap->path + "/snapshot.dump.config", std::ios::in | std::ios::binary);
+		if (!snapshot.is_open())
+			return vart_ml_log_err_msg(vart_ml_error::FILE_ACCESS_OPEN_FAILURE,
+			                           "Failed opening snapshot file %s.\n",
+			                           (snap->path + "/snapshot.dump.config").c_str());
 
 		err = npu_run_snapshot_txt(snap, snapshot);
 		if (err)

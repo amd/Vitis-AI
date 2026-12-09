@@ -69,7 +69,7 @@ static int test_ctrlbus(uint32_t ip_idx)
 		mctrl_mem_len  = MCTRL_MEM_LEN;
 		mctrl_mem_mask = MCTRL_MEM_MASK;
 	}
-	else if (arch != FpgaArchitecture::AIEML_V1C)
+	else if (arch != FpgaArchitecture::AIEML_V1C && arch != FpgaArchitecture::AIEML_V2A)
 	{
 		mctrl_mem_base = VERSAL_MCTRL_MEM_TEST_BASE;
 		mctrl_mem_len  = VERSAL_MCTRL_MEM_TEST_LEN;
@@ -111,7 +111,7 @@ static void test_ctrlbus_perf(uint32_t ip_idx)
 		mctrl_mem_base = MCTRL_MEM_BASE;
 		mctrl_mem_len  = MCTRL_MEM_LEN;
 	}
-	else if (arch != FpgaArchitecture::AIEML_V1C)
+	else if (arch != FpgaArchitecture::AIEML_V1C && arch != FpgaArchitecture::AIEML_V2A)
 	{
 		mctrl_mem_base = VERSAL_MCTRL_MEM_TEST_BASE;
 		mctrl_mem_len  = VERSAL_MCTRL_MEM_TEST_LEN;
@@ -297,7 +297,7 @@ static int npu_sanity_checks(uint32_t ip_idx)
 	}
 	vart_ml_log(LOG_INFO, "Clock 4x     frequency: %.2f MHz.\n", clk);
 
-	if (arch != FpgaArchitecture::AIEML_V1C)
+	if (arch != FpgaArchitecture::AIEML_V1C && arch != FpgaArchitecture::AIEML_V2A)
 	{
 		err = npu_measure_freq(CLK_2X, ip_idx, 0, &clk);
 		if (err)
@@ -740,7 +740,7 @@ int tester(int argc, const char** argv)
 	if (npu_get_nbddrs() != 1 and fpgaFamily != VERSAL)
 		vart_ml_log(LOG_INFO,
 		            "The DDR debug module only works on single-DDR on UltraScale, skipping its tests.\n");
-	else if (arch != FpgaArchitecture::AIEML_V1C)
+	else if (arch != FpgaArchitecture::AIEML_V1C && arch != FpgaArchitecture::AIEML_V2A)
 	{
 		if (npu_is_embedded())
 		{
@@ -813,7 +813,7 @@ static int get_config(uint32_t ip_idx, std::ostringstream* configs)
 	*configs << "board name           : " << npu_get_boardname(ip_idx) << std::endl;
 	*configs << "boards               : " << 1 << std::endl;
 
-	if (arch == AIEML_V1C)
+	if (arch == AIEML_V1C || arch == AIEML_V2A)
 	{
 		*configs << "AIE                  : " << npu_get_nbcolumns(ip_idx) * npu_get_nbaiepercolumn(ip_idx)
 		         << " = " << npu_get_nbcolumns(ip_idx) << "x" << npu_get_nbaiepercolumn(ip_idx) << std::endl;
@@ -850,7 +850,7 @@ static int get_config(uint32_t ip_idx, std::ostringstream* configs)
 	if (!rv.empty())
 		rv.pop_back();
 
-	if (arch != AIEML_V1C)
+	if (arch != AIEML_V1C && arch != AIEML_V2A)
 	{
 		*configs << "enabled cores        : " << rv << std::endl;
 		*configs << "split core           : " << is_splitCore_en(ip_idx) << std::endl;
@@ -870,6 +870,8 @@ static int get_config(uint32_t ip_idx, std::ostringstream* configs)
 		*configs << "AIE";
 	else if (arch == AIEML_V1C)
 		*configs << "AIEML_V1C";
+	else if (arch == AIEML_V2A)
+		*configs << "AIEML_V2A";
 
 	return err;
 }

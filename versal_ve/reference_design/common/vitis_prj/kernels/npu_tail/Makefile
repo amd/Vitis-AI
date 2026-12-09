@@ -1,3 +1,7 @@
+# ===========================================================
+# Copyright(C) 2025-2026 Advanced Micro Devices Inc.  All Rights Reserved.
+# ===========================================================
+
 #+----------------------------------------------------------------------------
 #| Vitis Makefile- Developed using new makefile code
 #| This make file is generated when the test is run

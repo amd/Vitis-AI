@@ -43,11 +43,11 @@ int onnx_destroy_node(struct onnx_context_node) { return missing_library_error(_
 int onnx_run_inference(struct onnx_context_node,
                        const void*,
                        const char**,
-                       const int64_t**,
-                       void**,
+                       const std::vector<std::vector<int64_t>>&,
+                       const std::vector<onnx_buffer>&,
                        const char**,
-                       const int64_t**,
-                       void**)
+                       const std::vector<std::vector<int64_t>>&,
+                       const std::vector<onnx_buffer>&)
 {
 	return missing_library_error(__func__);
 }

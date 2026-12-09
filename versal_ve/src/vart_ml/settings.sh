@@ -26,6 +26,7 @@ main() {
     export LD_LIBRARY_PATH=$BASEDIR/utils:$LD_LIBRARY_PATH
     export LD_LIBRARY_PATH=$BASEDIR/vart_ml_runner:$LD_LIBRARY_PATH
     export LD_LIBRARY_PATH=$BASEDIR/onnx_runner:$LD_LIBRARY_PATH
+    export LD_LIBRARY_PATH=$BASEDIR/kernel_runner:$LD_LIBRARY_PATH
 }
 
 main

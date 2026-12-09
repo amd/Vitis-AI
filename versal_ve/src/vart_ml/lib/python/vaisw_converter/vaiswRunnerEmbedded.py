@@ -120,6 +120,27 @@ class ZTorch(VaiswEmbedded):
             return preproc_transform.call_original_func(t)
         return t
 
+    def _get_torch_value_device(self, value, torch):
+        if isinstance(value, torch.Tensor):
+            return value.device
+        if isinstance(value, (list, tuple)):
+            for v in value:
+                device = self._get_torch_value_device(v, torch)
+                if device is not None:
+                    return device
+        if isinstance(value, dict):
+            for v in value.values():
+                device = self._get_torch_value_device(v, torch)
+                if device is not None:
+                    return device
+        return None
+
+    def _numpy_outputs_to_torch(self, outputs, torch, device):
+        outputs = [torch.from_numpy(o) for o in outputs]
+        if device is not None:
+            outputs = [o.to(device) for o in outputs]
+        return outputs
+
     def _set_outputs_format(self, pytorchModel, torch_inputs, call_kwargs):
         """
         Set the outputs_format with the output of the pytorch model
@@ -181,6 +202,7 @@ class ZTorch(VaiswEmbedded):
 
         if call_kwargs is None:
             call_kwargs = {}
+        output_device = self._get_torch_value_device((inputs, call_kwargs), torch)
         if self._outputs_format is None:
             self._set_outputs_format(model, inputs, call_kwargs)
 
@@ -213,7 +235,7 @@ class ZTorch(VaiswEmbedded):
         outputs = super().run(model, inputs, **kwargs)
 
         if torchOutput:
-            outputs = [torch.from_numpy(o) for o in outputs]
+            outputs = self._numpy_outputs_to_torch(outputs, torch, output_device)
 
         new_outputs = copy.deepcopy(self._outputs_format)
         self._fill_outputs_format_with_iriz_outputs(new_outputs, outputs)

@@ -3,7 +3,7 @@
 
 INSTALL_DIR=VAI_NPU_SW
 
-npu_sw=vitis_ai_V6.3_VAI_NPU_SW.tgz
+npu_sw=vitis_ai_V6.4_VAI_NPU_SW.tgz
 
 LIST_FILE=.list
 DEP_FILE=.dep.$(npu_sw)

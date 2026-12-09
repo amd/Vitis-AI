@@ -1,6 +1,6 @@
-## Vitis X+ML reference design for VEK280 (EDF / PetaLinux-free)
+## Vitis X+ML reference design for VEK280 (EDF)
 
-Source the 2026.1 Vitis tools in the bash shell (no PetaLinux), and skips sourcing if they
+Source the 2026.1 Vitis tools in the bash shell, and skips sourcing if they
 are already available.
 
 Make sure the hw, sw is built before the vitis_prj build.

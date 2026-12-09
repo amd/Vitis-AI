@@ -68,9 +68,9 @@ int main(int argc, char* argv[])
 	auto runner =
 	    vart::RunnerFactory::create_runner(vart::RunnerType::VAIML, options.snapshots[0], runner_options);
 
-	float accuracy[2] = { 0, 0 };
+	std::pair<float, float> accuracy{ 0, 0 };
 
-	err = read_images_options(options, runner->get_batch_size());
+	err = read_images_options(options, runner->get_batch_size(vart::TensorDirection::INPUT));
 	if (err)
 		return err;
 
@@ -82,16 +82,23 @@ int main(int argc, char* argv[])
 	if (use_dummy_image || options.categories.empty() || options.gold.empty())
 		nbComparedImages = 0;
 
+	/* CPU buffers outlive all tensor views, including on early returns. */
+	cpu_buffer_pool cpu_buffers;
+
 	/* Prepare run tensors [nb threads][batch size][nb inputs/outputs] */
 	std::vector<std::vector<std::vector<vart::NpuTensor>>> runInputTensors(options.nbThreads);
 	std::vector<std::vector<std::vector<vart::NpuTensor>>> runOutputTensors(options.nbThreads);
 
+	runner_cleanup cleanup(runner);
+
 	/* Configure runners */
 	for (size_t t = 0; t < options.nbThreads; t++)
 	{
-		runInputTensors[t] = allocate_tensor_buffers(runner, vart::TensorDirection::INPUT, batchSize);
+		runInputTensors[t] =
+		    allocate_tensor_buffers(runner, vart::TensorDirection::INPUT, batchSize, cpu_buffers);
 
-		runOutputTensors[t] = allocate_tensor_buffers(runner, vart::TensorDirection::OUTPUT, batchSize);
+		runOutputTensors[t] =
+		    allocate_tensor_buffers(runner, vart::TensorDirection::OUTPUT, batchSize, cpu_buffers);
 	}
 
 	if (use_dummy_image)
@@ -123,6 +130,14 @@ int main(int argc, char* argv[])
 
 		job_handle[thread_idx] =
 		    runner->execute_async(runInputTensors[thread_idx], runOutputTensors[thread_idx]);
+		status = job_handle[thread_idx].status;
+		if (status != vart::StatusCode::SUCCESS)
+		{
+			std::cout << red << "[TEST_ERROR] "
+			          << std::any_cast<std::string>(runner->get_property("model_name"))
+			          << " failed during async submission." << reset << std::endl;
+			return static_cast<int>(status);
+		}
 
 		thread_idx++;
 
@@ -171,9 +186,6 @@ int main(int argc, char* argv[])
 
 	std::cout << "[AMD] [" << std::any_cast<std::string>(runner->get_property("model_name")) << "] "
 	          << nbImages / elapsed_s.count() << " imgs/s (" << nbImages << " images)" << std::endl;
-
-	free_tensor_buffers(runInputTensors);
-	free_tensor_buffers(runOutputTensors);
 
 	return static_cast<int>(status);
 }

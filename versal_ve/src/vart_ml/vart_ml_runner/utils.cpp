@@ -47,6 +47,10 @@ static std::unordered_map<std::string, MemoryLayout> string_to_memory_layout_map
 	{ "NHWC8", MemoryLayout::NHWC8 },
 	{ "NC4HW4", MemoryLayout::NC4HW4 },
 	{ "NC8HW8", MemoryLayout::NC8HW8 },
+	{ "NCHWC4", MemoryLayout::NCHWC4 },
+	{ "NCHWC8", MemoryLayout::NCHWC8 },
+	{ "NCC4HW", MemoryLayout::NCC4HW },
+	{ "NCC8HW", MemoryLayout::NCC8HW },
 	{ "HCWNC4", MemoryLayout::HCWNC4 },
 	{ "HCWNC8", MemoryLayout::HCWNC8 },
 	{ "HCWNC16", MemoryLayout::HCWNC16 },
@@ -375,19 +379,19 @@ size_t VartMLRunner::compute_onnx_scratch_bytes(void) const
 		{
 			/* ctx->input_infos[i].size is 0 for variable-dim tensors; fall back to the
 			 * same source used for staging buffer sizing to get a non-zero estimate. */
-			per_thread +=
-			    (ctx->input_infos[i].size > 0)
-			        ? ctx->input_infos[i].size
-			        : get_tensor_info_by_name(node.input_tensors_name[i], TensorType::CPU).size_in_bytes
-			              * batchSize_;
+			per_thread += (ctx->input_infos[i].size > 0)
+			                  ? ctx->input_infos[i].size
+			                  : get_tensor_info_by_name(node.input_tensors_name[i], TensorType::CPU)
+			                            .allocation_size_in_bytes
+			                        * batchSize_;
 		}
 		for (size_t i = 0; i < ctx->output_count; i++)
 		{
-			per_thread +=
-			    (ctx->output_infos[i].size > 0)
-			        ? ctx->output_infos[i].size
-			        : get_tensor_info_by_name(node.output_tensors_name[i], TensorType::CPU).size_in_bytes
-			              * batchSize_;
+			per_thread += (ctx->output_infos[i].size > 0)
+			                  ? ctx->output_infos[i].size
+			                  : get_tensor_info_by_name(node.output_tensors_name[i], TensorType::CPU)
+			                            .allocation_size_in_bytes
+			                        * batchSize_;
 		}
 	}
 	/* Staging buffers are pre-allocated per node_desc at thread pool init and already accounted
@@ -452,7 +456,8 @@ void* VartMLRunner::malloc_sub(void* parent_vaddr, size_t offset, size_t size) c
 
 void VartMLRunner::free_buffer(void* buffer_ptr) const
 {
-	return npu_free(npu_get_ddr_vaddr_from_vaddr(buffer_ptr));
+	// Preserve XRT sub-buffer identity instead of converting it to a shared mapping.
+	return npu_free(npu_is_xrt_en() ? buffer_ptr : npu_get_ddr_vaddr_from_vaddr(buffer_ptr));
 }
 
 void VartMLRunner::dump_graph()

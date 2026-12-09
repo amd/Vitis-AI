@@ -40,17 +40,22 @@ class NpuTensorPriv
 	NpuTensorInfo         info_;
 	std::shared_ptr<void> parent_buffer_;
 	std::shared_ptr<void> buffer_;
-	MemoryType            memory_type_;
-	bool                  is_const_buffer_; // true if buffer was provided as const void*
-	bool                  is_wrapped_;      // true if buffer_ is user-provided, false if Runner allocated
-	bool                  is_sub_tensor_;   // true if tensor is a sub-tensor of a parent tensor
-	bool                  is_packed_;       // true if all frames of a batch are contiguous in DDR memory
+	// Owns the XRT import independently of the borrowed FD stored in buffer_.
+	std::shared_ptr<void> imported_buffer_;
+	// Set once for runner-owned DDR buffers; valid while their shared owners live.
+	uint64_t   cached_physical_address_ = 0;
+	MemoryType memory_type_;
+	bool       is_const_buffer_; // true if buffer was provided as const void*
+	bool       is_wrapped_;      // true if buffer_ is user-provided, false if Runner allocated
+	bool       is_sub_tensor_;   // true if tensor is a sub-tensor of a parent tensor
+	bool       is_packed_;       // true if all frames of a batch are contiguous in DDR memory
 
 	NpuTensorPriv()
 	    : info_({}),
 	      parent_buffer_(nullptr),
 	      buffer_(nullptr),
 	      memory_type_(MemoryType::UNKNOWN),
+	      is_const_buffer_(false),
 	      is_wrapped_(true),
 	      is_sub_tensor_(false),
 	      is_packed_(false)
@@ -81,6 +86,21 @@ class NpuTensorPriv
 	      is_packed_(false)
 	{
 		validate_and_initialize();
+	}
+
+	// Copies metadata for execution while retaining the same buffer owners.
+	NpuTensorPriv(const NpuTensorPriv& source, bool force_packed)
+	    : info_(source.info_),
+	      parent_buffer_(source.parent_buffer_),
+	      buffer_(source.buffer_),
+	      imported_buffer_(source.imported_buffer_),
+	      cached_physical_address_(source.cached_physical_address_),
+	      memory_type_(source.memory_type_),
+	      is_const_buffer_(source.is_const_buffer_),
+	      is_wrapped_(source.is_wrapped_),
+	      is_sub_tensor_(source.is_sub_tensor_),
+	      is_packed_(force_packed || source.is_packed_)
+	{
 	}
 
 	// Delete copy constructor and copy assignment operator
@@ -132,6 +152,27 @@ class NpuTensorPrivAccess
 	 * @return Const pointer to the implementation object.
 	 */
 	static const NpuTensorPriv* get_impl(const NpuTensor& tensor) { return tensor.priv_.get(); }
+
+	/** @brief Whether the tensor has DDR backing, supplied directly or imported from a DMA-BUF. */
+	static bool has_ddr_backing(const NpuTensor& tensor)
+	{
+		const auto type = tensor.get_memory_type();
+		return type == MemoryType::XRT_BO || type == MemoryType::DMA_FD;
+	}
+
+	/**
+	 * @brief Share metadata for execution, copying it only if the packed flag changes.
+	 * @param tensor Source tensor; its metadata is left unchanged.
+	 * @param force_packed Treat a single-frame execution as packed.
+	 */
+	static NpuTensor copy_for_execution(const NpuTensor& tensor, bool force_packed)
+	{
+		NpuTensor copy = tensor;
+		// Keep execution's packed override private to avoid changing caller metadata.
+		if (tensor.priv_ && force_packed && !tensor.priv_->is_packed_)
+			copy.priv_ = std::make_shared<NpuTensorPriv>(*tensor.priv_, true);
+		return copy;
+	}
 
   private:
 	NpuTensorPrivAccess() = delete; // Static-only class

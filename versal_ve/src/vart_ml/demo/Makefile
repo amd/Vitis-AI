@@ -16,7 +16,7 @@
 ifeq ($(shell uname -m),aarch64)
 	BASEDIR=$(VAISW_INSTALL_DIR)/vart_ml
 	OPENCV=opencv4
-	LDFLAGS=-L$(BASEDIR)/npu_runner -L$(BASEDIR)/io -L$(BASEDIR)/utils -L$(BASEDIR)/vart_ml_runner -L$(BASEDIR)/onnx_runner
+	LDFLAGS=-L$(BASEDIR)/npu_runner -L$(BASEDIR)/io -L$(BASEDIR)/utils -L$(BASEDIR)/vart_ml_runner -L$(BASEDIR)/onnx_runner -L$(BASEDIR)/kernel_runner
 else
 	OPENCV=opencv
 	LDFLAGS=-L$(VAISW_INSTALL_DIR)/lib/vaisw
@@ -24,12 +24,12 @@ endif
 
 CPPFLAGS=-I.
 CPPFLAGS+=-I..
-CXXFILES=common.cpp
+CXXFILES=common.cpp object_detection.cpp
 CXXFLAGS=$(shell pkg-config --cflags $(OPENCV)) $(CXXFILES) -Wall -Wextra -Werror -std=c++20 -O3 -mcpu=native -pthread
 LDLIBS=$(shell pkg-config --libs $(OPENCV))
-LDLIBS+=-lnpu_runner -lio -lutils -lvart_ml_runner -lonnx_runner
+LDLIBS+=-lnpu_runner -lio -lutils -lvart_ml_runner -lonnx_runner -lkernel_runner
 
-TARGETS:= connect simple_demo async_demo multi_models_demo multi_threads_demo vart_ml_demo hot_swap_demo
+TARGETS:= simple_demo async_demo callback_demo multi_models_demo multi_threads_demo multi_threads_perf_demo vart_ml_demo hot_swap_demo
 
 all: $(TARGETS)
 

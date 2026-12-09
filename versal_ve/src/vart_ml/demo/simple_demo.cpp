@@ -66,9 +66,9 @@ int main(int argc, char* argv[])
 	auto runner =
 	    vart::RunnerFactory::create_runner(vart::RunnerType::VAIML, options.snapshots[0], runner_options);
 
-	float accuracy[2] = { 0, 0 };
+	std::pair<float, float> accuracy{ 0, 0 };
 
-	err = read_images_options(options, runner->get_batch_size());
+	err = read_images_options(options, runner->get_batch_size(vart::TensorDirection::INPUT));
 	if (err)
 		return err;
 
@@ -82,11 +82,14 @@ int main(int argc, char* argv[])
 	if (!check_accuracy)
 		nbComparedImages = 0;
 
+	/* CPU buffers outlive all tensor views, including on early returns. */
+	cpu_buffer_pool cpu_buffers;
+
 	/* Prepare run tensors [batch size][nb inputs/outputs] */
 	std::vector<std::vector<vart::NpuTensor>> runInputTensors =
-	    allocate_tensor_buffers(runner, vart::TensorDirection::INPUT, batchSize);
+	    allocate_tensor_buffers(runner, vart::TensorDirection::INPUT, batchSize, cpu_buffers);
 	std::vector<std::vector<vart::NpuTensor>> runOutputTensors =
-	    allocate_tensor_buffers(runner, vart::TensorDirection::OUTPUT, batchSize);
+	    allocate_tensor_buffers(runner, vart::TensorDirection::OUTPUT, batchSize, cpu_buffers);
 
 	if (use_dummy_image)
 		fill_dummy_buffers(runInputTensors);
@@ -97,7 +100,11 @@ int main(int argc, char* argv[])
 	for (size_t n = 0; n < nbImages; n += batchSize)
 	{
 		if (n + batchSize > nbImages)
+		{
 			batchSize = nbImages - n;
+			runInputTensors.resize(batchSize);
+			runOutputTensors.resize(batchSize);
+		}
 
 		if (!use_dummy_image)
 		{
@@ -141,9 +148,6 @@ int main(int argc, char* argv[])
 
 	std::cout << "[AMD] [" << std::any_cast<std::string>(runner->get_property("model_name")) << "] "
 	          << nbImages / elapsed_s.count() << " imgs/s (" << nbImages << " images)" << std::endl;
-
-	free_tensor_buffers(runInputTensors);
-	free_tensor_buffers(runOutputTensors);
 
 	return static_cast<int>(status);
 }

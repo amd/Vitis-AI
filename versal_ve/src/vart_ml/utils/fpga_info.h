@@ -62,11 +62,12 @@ extern "C"
 		V1,
 		V2,
 		AIEML_V1C,
+		AIEML_V2A,
 	};
 
 	static inline const char* stringFromArch(enum FpgaArchitecture arch)
 	{
-		static const char* strings[] = { "V1", "V2", "AIEML_V1C" };
+		static const char* strings[] = { "V1", "V2", "AIEML_V1C", "AIEML_V2A" };
 
 		return strings[arch];
 	}
@@ -77,6 +78,8 @@ extern "C"
 			return V1;
 		else if (strcmp(str, "V2") == 0)
 			return V2;
+		else if (strcmp(str, "AIEML_V2A") == 0)
+			return AIEML_V2A;
 		else
 			return AIEML_V1C;
 	}
@@ -139,6 +142,18 @@ std::vector<size_t> convertToVector(const std::string& src);
  * @return int The Vart ML error (vart_ml_error_id) code of the operation.
  */
 int parse_fpga_info(uint32_t timestamp, std::map<std::string, std::string>& fpga_info);
+
+/**
+ * @brief Read and validate a required unsigned 32-bit FPGA metadata attribute.
+ *
+ * @param fpga_info The parsed FPGA metadata.
+ * @param attribute The metadata key to read.
+ * @param result Receives the value on success.
+ * @return int The Vart ML error code of the operation.
+ */
+int get_fpga_info_uint32(const std::map<std::string, std::string>& fpga_info,
+                         const char*                               attribute,
+                         uint32_t&                                 result);
 
 /**
  * @brief Print the fpga_info file content.

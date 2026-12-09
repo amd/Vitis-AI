@@ -60,12 +60,6 @@ static int activate_license(const npu_snapshot_t* snap)
 	return vart_ml_error::SUCCESS;
 }
 
-static void npu_load_configs(const npu_snapshot_t* snap)
-{
-	for (auto& p : snap->ctrl_reg_config)
-		npu_write_cfg(p.first, p.second.data(), p.second.size(), snap->ip_idx);
-}
-
 static void npu_set_nbuff_addr_us(const npu_snapshot_t* snap, const std::vector<uint64_t>& nbuff)
 {
 	// NBUFF: write config area phy addr - 28 bits
@@ -84,6 +78,15 @@ static void npu_set_nbuff_addr_us(const npu_snapshot_t* snap, const std::vector<
 	    NBUFF_BASE_OFFSET_USCALE, (const uint32_t*)(nbuff_32b.data()), nbuff_32b.size(), snap->ip_idx);
 }
 
+static void npu_start_nbuff_us(const npu_snapshot_t* snap)
+{
+	supervisor_reg sup_reg;
+	npu_read_cfg(SUPERVISOR_REG_SYS_OFFSET, &sup_reg.reg, 1, snap->ip_idx);
+
+	sup_reg.bf.use_nbuf = 1;
+	npu_write_cfg(SUPERVISOR_REG_SYS_OFFSET, (const uint32_t*)&sup_reg, 1, snap->ip_idx);
+}
+
 static void npu_clean_nbuff_us(const npu_snapshot_t* snap)
 {
 	supervisor_reg sup_reg;
@@ -91,6 +94,15 @@ static void npu_clean_nbuff_us(const npu_snapshot_t* snap)
 
 	sup_reg.bf.use_nbuf = 0;
 	npu_write_cfg(SUPERVISOR_REG_SYS_OFFSET, (const uint32_t*)&sup_reg, 1, snap->ip_idx);
+}
+
+static void npu_load_configs(const npu_snapshot_t* snap)
+{
+	for (auto& p : snap->ctrl_reg_config)
+		npu_write_cfg(p.first, p.second.data(), p.second.size(), snap->ip_idx);
+
+	if (snap->arch == FpgaArchitecture::V1 || snap->arch == FpgaArchitecture::V2)
+		npu_start_nbuff_us(snap);
 }
 
 int npu_start_inference(const npu_snapshot_t* snap, struct vcd_context& vcd_context)
@@ -314,8 +326,10 @@ int npu_wait_for_inference(const npu_snapshot* snap)
 	else
 	{
 #ifndef DEBUG
-		uint64_t timeout    = (snap->arch == FpgaArchitecture::AIEML_V1C) ? 5000000 * STATUS_POLL_TIMEOUT
-		                                                                  : 1000000 * STATUS_POLL_TIMEOUT;
+		uint64_t timeout =
+		    (snap->arch == FpgaArchitecture::AIEML_V1C || snap->arch == FpgaArchitecture::AIEML_V2A)
+		        ? 5000000 * STATUS_POLL_TIMEOUT
+		        : 1000000 * STATUS_POLL_TIMEOUT;
 		bool     is_done    = false;
 		uint64_t start_time = timeus();
 		uint32_t sublayerPrev, supraPrev;
@@ -386,7 +400,7 @@ int npu_wait_for_inference(const npu_snapshot* snap)
 			npu_write_cfg(ENABLE_OFFSET(s, c), &x.reg, 1, snap->ip_idx);
 		}
 
-		// Remove nbuff enable flag
+		/* Do not remove, disabling nbuff between run is needed */
 		npu_clean_nbuff_us(snap);
 	}
 
@@ -405,12 +419,18 @@ bool npu_check_asserts(uint32_t ip_idx)
 
 	uint32_t buf[NB_ASSERT_REGS];
 	uint32_t status;
-	npu_read_cfg(
-	    (arch == FpgaArchitecture::AIEML_V1C) ? ASSERTS_OFFSET_V1C : ASSERTS_OFFSET, &status, 1, ip_idx);
+	npu_read_cfg((arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
+	                 ? ASSERTS_OFFSET_V1C
+	                 : ASSERTS_OFFSET,
+	             &status,
+	             1,
+	             ip_idx);
 	if (status == 0)
 		return true;
 
-	npu_read_cfg((arch == FpgaArchitecture::AIEML_V1C) ? ASSERTS_BASE_OFFSET_V1C : ASSERTS_BASE_OFFSET,
+	npu_read_cfg((arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
+	                 ? ASSERTS_BASE_OFFSET_V1C
+	                 : ASSERTS_BASE_OFFSET,
 	             buf,
 	             NB_ASSERT_REGS,
 	             ip_idx);
@@ -519,14 +539,15 @@ npu_set_nbuff_addr(const npu_snapshot_t* snap, const std::vector<std::vector<uin
 	{
 		std::map<size_t, std::string> nbuf2text;
 
-		if (arch == FpgaArchitecture::AIEML_V1C)
+		if (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
 			for (size_t i = 0; i < snap->tmp_area_addr.size(); i++)
 				nbuf2text[i] = "DDR_TMP[" + std::to_string(i) + "]";
 
 		for (size_t i = 0; i < snap->inputs.size(); i++)
 		{
-			size_t iter = (arch == FpgaArchitecture::AIEML_V1C) ? snap->inputs[i].batchSize
-			                                                    : npu_get_nbcores(snap->ip_idx);
+			size_t iter = (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
+			                  ? snap->inputs[i].batchSize
+			                  : npu_get_nbcores(snap->ip_idx);
 			for (size_t b = 0; b < iter; b++)
 				nbuf2text[snap->inputs[i].nbuf_idx[0][b]] =
 				    " inputs[" + std::to_string(i) + "][" + std::to_string(b) + "] " + snap->inputs[i].name;
@@ -538,8 +559,9 @@ npu_set_nbuff_addr(const npu_snapshot_t* snap, const std::vector<std::vector<uin
 
 		for (size_t i = 0; i < snap->outputs.size(); i++)
 		{
-			size_t iter = (arch == FpgaArchitecture::AIEML_V1C) ? snap->outputs[i].batchSize
-			                                                    : npu_get_nbcores(snap->ip_idx);
+			size_t iter = (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
+			                  ? snap->outputs[i].batchSize
+			                  : npu_get_nbcores(snap->ip_idx);
 			for (size_t b = 0; b < iter; b++)
 				nbuf2text[snap->outputs[i].nbuf_idx[0][b]] =
 				    "outputs[" + std::to_string(i) + "][" + std::to_string(b) + "] " + snap->outputs[i].name;
@@ -583,7 +605,7 @@ npu_set_nbuff_addr(const npu_snapshot_t* snap, const std::vector<std::vector<uin
 			              snap->ip_idx);
 		}
 	}
-	else if (arch == FpgaArchitecture::AIEML_V1C)
+	else if (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
 	{
 		uint64_t nbuff_offset = NBUFF_BASE_OFFSET + start * sizeof(uint64_t);
 

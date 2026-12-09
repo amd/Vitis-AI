@@ -6,7 +6,7 @@ SHELL=bash
 # this is the default IP name, this can be overwritten using variable environment
 TARGET_NPU?=VE2802_NPU_IP
 
-package_prefix=vitis_ai_V6.3
+package_prefix=vitis_ai_V6.4
 ip=${package_prefix}_${TARGET_NPU}
 
 IP_LIST_FILE=.np.list

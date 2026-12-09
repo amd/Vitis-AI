@@ -635,6 +635,8 @@ RUN umask 0 && \
   cd darkflow && \
   /tmp/vaisw_config_add.bash "debug.ccontiguous=true" > vaisw.ini
 
+RUN python3 -m pip install --no-cache-dir --no-deps py-cpuinfo
+
 # set python encoding
 ENV PYTHONIOENCODING="utf-8"
 

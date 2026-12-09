@@ -398,7 +398,7 @@ bool EmbeddedStats::isFirstRun(void)
 	return _uploadCnt == -1;
 }
 
-void EmbeddedStats::addSubGraph(int hash_, const std::string& name_, bool onnxSubGraph_)
+void EmbeddedStats::addSubGraph(int hash_, const std::string& name_, bool onnxSubGraph_, bool kernelSubGraph_)
 {
 	if (_log_libLevel == "LIB_RUNSTATS")
 		vart_ml_log(LOG_INFO,
@@ -426,19 +426,25 @@ void EmbeddedStats::addSubGraph(int hash_, const std::string& name_, bool onnxSu
 	}
 	else
 		graphInfo.name = name_;
-	graphInfo.runOnCpu = onnxSubGraph_;
-	if (not onnxSubGraph_)
+	if (kernelSubGraph_)
 	{
+		graphInfo.runOnCpu = true;
+		_graph.nbKernelSubGraphs++;
+	}
+	else if (onnxSubGraph_)
+	{
+		graphInfo.runOnCpu = true;
+		_graph.nbOnnxSubGraphs++;
+	}
+	else
+	{
+		graphInfo.runOnCpu   = false;
 		graphInfo.firstGraph = true;
 		graphInfo.lastGraph  = true;
+		_graph.nbNpuSubGraphs++;
 	}
 
 	_graph.subGraphs.push_back(graphInfo);
-
-	if (onnxSubGraph_)
-		_graph.nbOnnxSubGraphs++;
-	else
-		_graph.nbNpuSubGraphs++;
 }
 
 void EmbeddedStats::setAsFirst(int hash_)
@@ -701,7 +707,7 @@ void EmbeddedStats::afterForward(int hash_, const SnapshotInfos& infos_)
 			            deltaTimes_.npu.runFpga,
 			            deltaTimes_.npu.cpu);
 
-			if (_graph.nbOnnxSubGraphs)
+			if (_graph.nbOnnxSubGraphs + _graph.nbKernelSubGraphs)
 				vart_ml_log(LOG_INFO, " | Framework %6.2f", deltaTimes_.framework.cpu);
 		}
 		vart_ml_log(LOG_INFO, "\n");
@@ -814,7 +820,7 @@ void EmbeddedStats::update_summary(const std::optional<DeltaTimes> medianDeltaTi
 			updateSummary("imgs per sec", 0);
 	}
 	updateSummary("Nb FPGA subgraphs", _graph.nbNpuSubGraphs);
-	updateSummary("Nb CPU subgraphs", _graph.nbOnnxSubGraphs);
+	updateSummary("Nb CPU subgraphs", _graph.nbOnnxSubGraphs + _graph.nbKernelSubGraphs);
 
 	_jsonRoot["summary"].update(_summary);
 }
@@ -865,8 +871,8 @@ void EmbeddedStats::summary()
 	            _graph.nbNpuSubGraphs > 1 ? "s" : "");
 	vart_ml_log(LOG_INFO,
 	            "[VART]\t\t\t %d Framework (CPU) subgraph%s\n",
-	            _graph.nbOnnxSubGraphs,
-	            _graph.nbOnnxSubGraphs > 1 ? "s" : "");
+	            (_graph.nbOnnxSubGraphs + _graph.nbKernelSubGraphs),
+	            (_graph.nbOnnxSubGraphs + _graph.nbKernelSubGraphs) > 1 ? "s" : "");
 	vart_ml_log(LOG_INFO, "[VART]\t\t %d sample%s\n", _nbImages, _nbImages > 1 ? "s" : "");
 	vart_ml_log(LOG_INFO, "[VART]\n");
 
@@ -1046,14 +1052,20 @@ void EmbeddedStats::summary()
 		            "[VART] |       Others                   |            |            | %10.2f |        "
 		            "    |\n",
 		            cpu_others);
-	if (_graph.nbOnnxSubGraphs)
+	if (_graph.nbOnnxSubGraphs + _graph.nbKernelSubGraphs)
+	{
+		std::string cpu_node_name = (_graph.nbOnnxSubGraphs && _graph.nbKernelSubGraphs)
+		                                ? "Mix   "
+		                                : ((_graph.nbKernelSubGraphs) ? "Kernel" : "OnnxRT");
 		vart_ml_log(LOG_INFO,
-		            "[VART] |   OnnxRT CPU (%  4d sub-graph%s | %10.2f | %10.2f | %10.2f |            |\n",
-		            _graph.nbOnnxSubGraphs,
-		            _graph.nbOnnxSubGraphs > 1 ? "s)" : ") ",
+		            "[VART] |   %s CPU (%  4d sub-graph%s | %10.2f | %10.2f | %10.2f |            |\n",
+		            cpu_node_name.c_str(),
+		            (_graph.nbOnnxSubGraphs + _graph.nbKernelSubGraphs),
+		            (_graph.nbOnnxSubGraphs + _graph.nbKernelSubGraphs) > 1 ? "s)" : ") ",
 		            minDeltaTimes.framework.cpu,
 		            maxDeltaTimes.framework.cpu,
 		            medianDeltaTimes.framework.cpu);
+	}
 	if (wholeGraph_others >= 0.01)
 		vart_ml_log(LOG_INFO,
 		            "[VART] |   Others                       |            |            | %10.2f |        "

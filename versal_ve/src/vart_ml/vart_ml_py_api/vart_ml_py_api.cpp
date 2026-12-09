@@ -108,7 +108,7 @@ VartMLRunner::VartMLRunner(const std::string&                             snapsh
 	runner_options["nb_threads"] = (size_t)1;
 
 	vartMLRunner_ = std::make_unique<vart::VartMLRunner>(snapshot_dir, runner_options);
-	batchSize_    = vartMLRunner_->get_batch_size();
+	batchSize_    = vartMLRunner_->get_batch_size(vart::TensorDirection::INPUT);
 
 	// Set ptrs and py arrays to their definitive size.
 	inputs_ptr_.resize(vartMLRunner_->get_num_input_tensors() * batchSize_, nullptr);
@@ -124,7 +124,8 @@ int VartMLRunner::alloc_tensors_ddr_bufs(const std::vector<vart::NpuTensorInfo>&
 
 	for (size_t i = 0; i < tensors.size(); i++)
 	{
-		void* buf = vartMLRunner_->malloc_buffer(tensors[i].size_in_bytes * batchSize_, i % nb_ddrs);
+		void* buf =
+		    vartMLRunner_->malloc_buffer(tensors[i].allocation_size_in_bytes * batchSize_, i % nb_ddrs);
 
 		std::vector<void*> bufs;
 		bufs.reserve(batchSize_);
@@ -134,7 +135,8 @@ int VartMLRunner::alloc_tensors_ddr_bufs(const std::vector<vart::NpuTensorInfo>&
 			if (dispatch_buffers_)
 				for (size_t b = 0; b < batchSize_; b++)
 				{
-					bufs.push_back(vartMLRunner_->malloc_buffer(tensors[i].size_in_bytes, (i + b) % nb_ddrs));
+					bufs.push_back(
+					    vartMLRunner_->malloc_buffer(tensors[i].allocation_size_in_bytes, (i + b) % nb_ddrs));
 
 					(*ddr_ptrs)[b * tensors.size() + i] = bufs.back();
 				}
@@ -142,7 +144,7 @@ int VartMLRunner::alloc_tensors_ddr_bufs(const std::vector<vart::NpuTensorInfo>&
 				for (size_t b = 0; b < batchSize_; b++)
 				{
 					bufs.push_back(vartMLRunner_->malloc_sub(
-					    buf, b * tensors[i].size_in_bytes, tensors[i].size_in_bytes));
+					    buf, b * tensors[i].allocation_size_in_bytes, tensors[i].allocation_size_in_bytes));
 
 					(*ddr_ptrs)[b * tensors.size() + i] = bufs.back();
 				}
@@ -542,10 +544,10 @@ std::vector<py::array> VartMLRunner::execute(const std::vector<py::array> inputs
 	// Get the batch size of the first input and consider this is the batch size of all inputs / outputs.
 	size_t batch_size = inputs[0].request().shape[0];
 
-	if (batch_size > vartMLRunner_->get_batch_size())
-		throw std::runtime_error("Input batch size (" + std::to_string(batch_size)
-		                         + ") exceeds model batch size ("
-		                         + std::to_string(vartMLRunner_->get_batch_size()) + ").");
+	if (batch_size > vartMLRunner_->get_batch_size(vart::TensorDirection::INPUT))
+		throw std::runtime_error(
+		    "Input batch size (" + std::to_string(batch_size) + ") exceeds model batch size ("
+		    + std::to_string(vartMLRunner_->get_batch_size(vart::TensorDirection::INPUT)) + ").");
 
 	batchSize_ = batch_size;
 
@@ -660,8 +662,8 @@ std::vector<py::array> VartMLRunner::execute(const std::vector<py::array> inputs
 			auto input_tensors_cpu =
 			    vartMLRunner_->get_tensors_info(vart::TensorDirection::INPUT, vart::TensorType::CPU)[i];
 
-			if (input_tensors[i].size_in_bytes == input_tensors_cpu.size_in_bytes
-			    && batch_size == vartMLRunner_->get_batch_size())
+			if (input_tensors[i].allocation_size_in_bytes == input_tensors_cpu.allocation_size_in_bytes
+			    && batch_size == vartMLRunner_->get_batch_size(vart::TensorDirection::INPUT))
 				vart::NpuTensorPrivAccess::get_impl(runInputTensors[b][i])->is_packed_ = !dispatch_buffers_;
 		}
 
@@ -673,8 +675,8 @@ std::vector<py::array> VartMLRunner::execute(const std::vector<py::array> inputs
 			auto output_tensors_cpu =
 			    vartMLRunner_->get_tensors_info(vart::TensorDirection::OUTPUT, vart::TensorType::CPU)[i];
 
-			if (output_tensors[i].size_in_bytes == output_tensors_cpu.size_in_bytes
-			    && batch_size == vartMLRunner_->get_batch_size())
+			if (output_tensors[i].allocation_size_in_bytes == output_tensors_cpu.allocation_size_in_bytes
+			    && batch_size == vartMLRunner_->get_batch_size(vart::TensorDirection::OUTPUT))
 				vart::NpuTensorPrivAccess::get_impl(runOutputTensors[b][i])->is_packed_ = !dispatch_buffers_;
 		}
 	}
@@ -682,7 +684,8 @@ std::vector<py::array> VartMLRunner::execute(const std::vector<py::array> inputs
 	// Start model execution.
 	vart::StatusCode status = vartMLRunner_->execute(runInputTensors, runOutputTensors);
 	if (status != vart::StatusCode::SUCCESS)
-		throw std::runtime_error("Error during runner execution\n");
+		throw std::runtime_error("Error during runner execution: " + std::string(vart::to_string(status))
+		                         + " (status " + std::to_string(static_cast<int>(status)) + ").");
 
 	// If output buffers are dispatched across DDRs, copy data to user outputs.
 	if (dispatch_buffers_)
@@ -715,7 +718,7 @@ void VartMLRunner::init_out_arrays(size_t batch_size, bool native)
 		vart::DataType        out_data_type  = output_tensors[i].data_type;
 		std::vector<uint32_t> output_shape   = output_tensors[i].shape;
 		std::vector<uint32_t> output_strides = output_tensors[i].strides;
-		size_t                img_size       = output_tensors[i].size_in_bytes;
+		size_t                img_size       = output_tensors[i].allocation_size_in_bytes;
 
 		// Force batch size of outputs to input batch size. If given inputs is complete, this has no
 		// effect.
@@ -805,8 +808,9 @@ int VartMLRunner::check_inputs(const std::vector<py::array> inputs)
 			float factor =
 			    (float)vart::get_data_type_size(in_data_type) / (float)get_data_type_size(expected_data_type);
 
-			input_tensors[i].data_type = in_data_type;
-			input_tensors[i].size_in_bytes *= factor;
+			input_tensors[i].data_type     = in_data_type;
+			input_tensors[i].size_in_bytes = input_tensors[i].size * vart::get_data_type_size(in_data_type);
+			input_tensors[i].allocation_size_in_bytes *= factor;
 		}
 
 		// Put the input strides in a vector.
