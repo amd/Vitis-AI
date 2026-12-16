@@ -20,7 +20,7 @@ Choose your device series and board, then follow the matching setup guidance:
 | Device series | Board selection | Getting started |
 |---|---|---|
 | AMD Versal AI Edge Series | See supported-device guidance in the official documentation. | Follow the [Vitis AI documentation](https://vitisai.docs.amd.com/) and refer to the "Versal AI Edge Series Development Flow" section. The [series README](versal_ve/README.md) summarizes repository-specific information. |
-| AMD Versal AI Edge Series Gen 2 | Select VEK385 Rev-A, VEK385 Rev-B, or RAVE2 in the [reference design overview](versal_2ve/reference_design/README.md). | Follow the [Vitis AI documentation](https://vitisai.docs.amd.com/) for installation and board bring-up, then use the selected board's linked reference-design guide. Browse [Gen 2 examples](versal_2ve/examples/README.md) for tutorials and sample applications. |
+| AMD Versal AI Edge Series Gen 2 | Select VEK385 Rev-A or VEK385 Rev-B in the [reference design overview](versal_2ve/reference_design/README.md). | Follow the [Vitis AI documentation](https://vitisai.docs.amd.com/) for installation and board bring-up, then use the selected board's linked reference-design guide. Browse [Gen 2 examples](versal_2ve/examples/README.md) for tutorials and sample applications. |
 
 ## Repository Contents
 

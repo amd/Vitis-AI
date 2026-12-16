@@ -2,7 +2,7 @@ DESCRIPTION = "reciepe for X+ML CPP applications"
 LICENSE = "Apache-2.0"
 
 SRC_URI = "git://github.com/amd/Vitis-AI.git;branch=main;protocol=https"
-SRCREV = "cb8b0c8d0f62ce123498d1c45235637bd75252ff"
+SRCREV = "6424c161f13125c7b2fc16fd357c8f5e5cdac12f"
 S = "${WORKDIR}/git/versal_2ve/examples/cpp_examples"
 LIC_FILES_CHKSUM = "file://${S}/LICENSE;md5=8ca1557542e93162af35eedb71a8e499"
 
