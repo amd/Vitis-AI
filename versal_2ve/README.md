@@ -9,17 +9,17 @@ Unless required by applicable law or agreed to in writing, software distributed 
 
 # Vitis AI for Versal AI Edge Series Gen 2
 
-Repository content for **Vitis AI 6.3** on the **AMD Versal AI Edge Series Gen 2** device series. For installation, board bringup, release notes, and user guides, see the [Vitis AI documentation portal](https://vitisai.docs.amd.com/).
+Repository content for **Vitis AI 6.4** on the **AMD Versal AI Edge Series Gen 2** device series. For installation, board bringup, release notes, and user guides, see the [Vitis AI documentation portal](https://vitisai.docs.amd.com/).
 
 ## Contents
 
 | Folder | README |
 |--------|--------|
 | [`examples/`](examples/) | [`examples/README.md`](examples/README.md) |
-| [`reference_design/`](reference_design/) | [`reference_design/vek385/README.md`](reference_design/vek385/README.md) |
+| [`reference_design/`](reference_design/) | [`reference_design/README.md`](reference_design/README.md) |
 
 ## Typical workflow
 
-1. [Build the VEK385 reference design](reference_design/vek385/README.md)
+1. [Build the reference design](reference_design/README.md)
 2. [Install Vitis AI and bring up the board](https://vitisai.docs.amd.com/)
 3. [Run tutorials and sample apps](examples/README.md)

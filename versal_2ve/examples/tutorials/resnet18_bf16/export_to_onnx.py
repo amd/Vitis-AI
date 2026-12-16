@@ -3,8 +3,6 @@
 
 import os
 import torch
-from transformers import AutoModel, AutoTokenizer, AutoFeatureExtractor, AutoImageProcessor
-from transformers.modeling_utils import PreTrainedModel
 from PIL import Image
 import numpy as np
 import timm
@@ -57,6 +55,8 @@ def load_model(model_name: str):
         model = timm.create_model(timm_model_name, pretrained=True)
         return model, None, True
     else:
+        # Imported here so that timm models export without transformers installed
+        from transformers import AutoModel, AutoTokenizer, AutoFeatureExtractor, AutoImageProcessor
         model = AutoModel.from_pretrained(model_name)
         is_vision = is_vision_model(model.config)
         

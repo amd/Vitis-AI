@@ -36,6 +36,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -522,18 +523,17 @@ class utils {
                                       bool random_io = false);
 
   /**
-   * @brief Print the post-execution performance table
-   * @details Prints an iteration-count context line, then one row per model with columns:
-   *            | Model | Average Inference Time | Average Throughput |
-   *          The reported time/throughput are per-iteration averages, one iteration being
-   *          one inference call that runs the model in parallel across its dp_size HW instances.
+   * @brief Print one benchmark row per model.
+   * @details Time = model's total time / --runs; FPS = dp_size * tensor_N * 1000 / time_ms.
    * @param opt           Parsed options containing all model configs
-   * @param iterations    Number of iterations executed for each model (printed as context)
-   * @param avg_ms        Per-model average inference latency in milliseconds
-   * @param batch_sizes   Per-model Data Parallelism size (dp_size; used to derive throughput)
+   * @param iterations    Number of executes per model, printed above the table
+   * @param avg_ms        Per-model time of one execute, in milliseconds
+   * @param batch_sizes   Per-model dp_size (frames one execute runs)
+   * @param models        Models used to read tensor N from the first input tensor
    */
   static void print_performance_summary(const Options& opt, uint32_t iterations, const std::vector<double>& avg_ms,
-                                        const std::vector<size_t>& batch_sizes);
+                                        const std::vector<size_t>& batch_sizes,
+                                        const std::vector<std::unique_ptr<VartMultimodelSeq>>& models);
 
  private:
   utils() = delete;
@@ -942,24 +942,42 @@ inline void utils::print_execution_summary(const Options& opt,
 }
 
 /**
- * @brief Print the post-execution performance table
- * @details Prints a context line with the iteration count, then one row per model
- *          showing the per-iteration average inference time (one inference call runs
- *          the model in parallel across its dp_size HW instances) and throughput.
+ * @brief Print one benchmark row per model.
+ * @details Time = model's total time / --runs; FPS = dp_size * tensor_N * 1000 / time_ms.
  * @param opt         Parsed options containing all model configs
- * @param iterations  Number of inference iterations per model (printed as context)
- * @param avg_ms      Per-model average inference latency in milliseconds
- * @param batch_sizes Per-model Data Parallelism size (dp_size; used to derive throughput)
+ * @param iterations  Number of executes per model, printed above the table
+ * @param avg_ms      Per-model time of one execute, in milliseconds
+ * @param batch_sizes Per-model dp_size (frames one execute runs)
+ * @param models      Models used to read tensor N from the first input tensor
  */
 inline void utils::print_performance_summary(const Options& opt,
                                              uint32_t iterations,
                                              const std::vector<double>& avg_ms,
-                                             const std::vector<size_t>& batch_sizes) {
+                                             const std::vector<size_t>& batch_sizes,
+                                             const std::vector<std::unique_ptr<VartMultimodelSeq>>& models) {
   std::vector<PerfEntry> entries;
   for (size_t i = 0; i < opt.models.size(); ++i) {
     const double ms_per_batch = (i < avg_ms.size()) ? avg_ms[i] : 0.0;
     const size_t batch_size = (i < batch_sizes.size()) ? batch_sizes[i] : 1;
-    const double fps = (ms_per_batch > 0.0) ? (static_cast<double>(batch_size) * 1000.0 / ms_per_batch) : 0.0;
+    /* FPS = dp_size * tensor_N * 1000 / avg_ms; tensor_N from the first input tensor (missing or zero uses 1) */
+    uint32_t tensor_n = 1U;
+    if (i < models.size() && models[i]) {
+      try {
+        const auto tensor_type = models[i]->get_ifm_alloc_tensor_type();
+        const auto& infos = models[i]->get_input_tensors_info(tensor_type);
+        if (!infos.empty()) {
+          const uint32_t n = get_batch_from_memory_layout(infos[0]);
+          if (n > 0U) {
+            tensor_n = n;
+          }
+        }
+      } catch (const std::exception&) {
+        tensor_n = 1U;
+      }
+    }
+    const double fps = (ms_per_batch > 0.0) ? (static_cast<double>(batch_size) * static_cast<double>(tensor_n) *
+                                                 1000.0 / ms_per_batch)
+                                            : 0.0;
     entries.push_back({"Model_" + std::to_string(i + 1), fmt_ms_per_inference(ms_per_batch, batch_size), fmt_fps(fps)});
   }
 

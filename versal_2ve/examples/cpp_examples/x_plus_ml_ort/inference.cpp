@@ -143,6 +143,7 @@ size_t get_tensor_size_in_bytes(Ort::ConstTensorTypeAndShapeInfo ort_tensor_info
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
       size_in_bytes = size * sizeof(uint16_t);  // ONNX uses uint16 to represent FP16
       break;
+    // TODO Handle other formats as well
     default:
       break;
   }
@@ -364,6 +365,7 @@ Ort::Value create_input_tensor(AppLogLevel log_level, const InferTensorInfo& ten
       /* Formats with float data that directly match the tensor's format */
       float_data = reinterpret_cast<float32_t*>(map_info.planes[0].data);
     } else {
+      // TODO get string form of mapinfo.fmt
       APP_LOG(AppLogLevel::ERROR, log_level, "Video Format %d is not compatible with shape format %s",
               static_cast<int>(map_info.fmt), get_memory_layout_string(tensor_info.meta.memory_layout).c_str());
       std::stringstream ss;
@@ -922,6 +924,7 @@ bool create_inference_context(PipelineContext* pipeline_ctx,
       model_info->out_tensors_info[i].meta.type = ort_tensor_info.GetElementType();
       model_info->out_tensors_info[i].meta.data_type = map_onnx_data_type(model_info->out_tensors_info[i].meta.type);
       model_info->out_tensors_info[i].meta.size_in_bytes = get_tensor_size_in_bytes(ort_tensor_info, model_batch_size);
+      /* TODO create a tensor in runtime wrapped with data required by postprocessing */
       auto tensor = Ort::Value::CreateTensor(
           model_info->allocator, model_info->out_tensors_info[i].meta.shape_i64.data(),
           model_info->out_tensors_info[i].meta.shape_i64.size(), model_info->out_tensors_info[i].meta.type);

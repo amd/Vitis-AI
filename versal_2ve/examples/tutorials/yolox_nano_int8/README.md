@@ -97,6 +97,7 @@ efficiently on the NPU.
 Run the conversion inside the Vitis AI Docker:
 
 ```bash
+python3 -m pip install onnx protobuf ml_dtypes --no-deps
 python3 convert_depthwise_to_regular.py --input pt_yolox-nano_3.5/quantized/yolox_nano_onnx_pt.onnx --output onnx_model/yolox_nano_onnx_pt_regular_conv.onnx
 ```
 
@@ -147,7 +148,8 @@ mkdir -p coco && cd coco
 
 # Download COCO 2017 validation images (~1GB, 5000 images)
 wget http://images.cocodataset.org/zips/val2017.zip
-unzip val2017.zip
+mkdir -p images
+unzip val2017.zip -d images/
 
 # Download COCO 2017 annotations (~241MB, required for accuracy evaluation)
 wget http://images.cocodataset.org/annotations/annotations_trainval2017.zip
@@ -157,6 +159,14 @@ cd ..
 ```
 
 Use `--coco-root <path>` if your dataset lives elsewhere.
+
+## Install Required Python Packages
+
+On the host machine, install the required Python packages:
+
+```bash
+python3 -m pip install -r requirements.txt
+```
 
 ## Step 4: Evaluate on CPU (Host)
 
@@ -224,11 +234,11 @@ and compute mAP as shown next.
 
 ## Step 7: Compute mAP on the x86 Host
 
-Copy the dumped JSON back to the host and compute mAP with pycocotools. If the
+Copy the dumped JSON back to the host and compute mAP with pycocotools (already installed via requirements.txt). If the
 COCO dataset is in a different location than the script default, pass
 `--coco-root`.
 
-```bash
+```
 python3 -m pip install pycocotools 
 python3 evaluate.py --coco-root <path/to/coco/datset> --from-results dumped_yolox_nano_onnx_pt_regular_conv.json
 ```
@@ -240,19 +250,19 @@ Loading detections from: dumped_yolox_nano_onnx_pt_regular_conv.json
 ...
  Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.209
  Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.367
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.216
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.071
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.218
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.334
+ Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.215
+ Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.070
+ Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.219
+ Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.333
  Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.209
  Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.338
  Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.366
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.136
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.405
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.558
+ Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.137
+ Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.406
+ Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.560
 
-mAP@[.5:.95] = 0.2091
-mAP@.5       = 0.3670
+mAP@[.5:.95] = 0.2088
+mAP@.5       = 0.3673
 ```
 
 ---
@@ -494,7 +504,7 @@ struct app_opt {
 **Usage:**
 
 ```bash
-./ml_vart_power --app-config vart_config.json --max-duration 140
+./ml_vart_power --app-config vart_config.json --dry-run --max-duration 140
 ```
 
 
@@ -630,7 +640,7 @@ Before initiating inference, transfer the following artifacts to the target boar
 
 ```bash
 cd /path/to/yolox_nano_int8
-./ml_vart_power --app-config vart_config.json --benchmark --max-duration 140
+./ml_vart_power --app-config vart_config.json --dry-run --benchmark --max-duration 140
 ```
 
 
@@ -673,48 +683,6 @@ scp root@<sc_ip>:/tmp/pmtool_*.csv ./
 
 
 
-### Sample Inference Console Output
-
-Console Output looks like:
-
-```
-Inference loop started (will stop after 140 seconds)
-Pattern: 200 inferences before sleep -> sleep 2s -> 100 inferences after sleep -> repeat
-1st loop iteration - running 200 inferences before sleep
-Inference time #1: 4.04 ms
-Inference time #2: 1.67 ms
-Inference time #3: 1.56 ms
-...
-Inference time #200: 1.54 ms
-Completed 200 inferences before sleep
-Setting AIE clock to 100MHz...
-INFO: Clock frequency of AIE partition(1) before setting is: 1250.00 MHz
-INFO: Setting clock freq of AIE partition(1) is successful
-Running clock freq of AIE partition(1) is: 104.00 MHz
-Sleep 2s
-Setting AIE clock to 1250MHz...
-INFO: Clock frequency of AIE partition(1) before setting is: 104.00 MHz
-INFO: Setting clock freq of AIE partition(1) is successful
-Running clock freq of AIE partition(1) is: 1250.00 MHz
-Running 100 inferences after sleep
-Inference time #1 (first after sleep): 1.71 ms
-Inference time #2: 1.55 ms
-...
-Inference time #100: 1.58 ms
-Completed 100 inferences after sleep
-Loop iteration 16 complete. Total inferences: 4800
----
-Reached maximum duration of forever loop
-Total loop iterations: 16
-Total inferences before sleep: 3200
-Total inferences after sleep: 1600
-Total inferences: 4800
-Average inference time over 4800 runs: 1.56 ms
-Run completed successfully.
-```
-
-
-
 ### Sample Power CSV Output
 
 CSV Output looks like:
@@ -722,13 +690,14 @@ CSV Output looks like:
 
 | Timestamp           | AIE-VCC_AIE_1-Power | AIE-VCC_AIE_2-Power | AIE-VCC_AIE_3-Power | AIE-VCC_AIE_4-Power | **AIE-TotalPower** |
 | ------------------- | ------------------- | ------------------- | ------------------- | ------------------- | ------------------ |
-| <timestamp>         | 0.648               | 0.701               | 0.669               | 0.722               | **2.740**          |
-| <timestamp>         | 0.652               | 0.706               | 0.676               | 0.737               | **2.771**          |
+| 2026-12-15 08:26:30 | 0.097               | 0.168               | 0.177               | 0.151               | **0.593**          |
+| 2026-12-15 08:26:30 | 0.112               | 0.160               | 0.158               | 0.153               | **0.583**          |
 | ...                 | ...                 | ...                 | ...                 | ...                 | ...                |
-| <timestamp>         | 0.097               | 0.167               | 0.169               | 0.147               | **0.580**          |
-| <timestamp>         | 0.100               | 0.173               | 0.161               | 0.133               | **0.567**          |
-| <timestamp>         | 0.635               | 1.099               | 0.674               | 0.730               | **3.138**          |
-| <timestamp>         | 0.634               | 0.686               | 0.667               | 0.725               | **2.712**          |
+| 2026-12-15 08:26:31 | 1.003               | 1.207               | 1.072               | 1.146               | **4.428**          |
+| 2026-12-15 08:26:31 | 0.105               | 0.160               | 0.165               | 0.161               | **0.591**          |
+| ...                 | ...                 | ...                 | ...                 | ...                 | ...                |
+| 2026-12-15 08:26:36 | 1.050               | 1.121               | 1.074               | 1.165               | **4.410**          |
+| 2026-12-15 08:26:36 | 0.111               | 0.163               | 0.158               | 0.164               | **0.596**          |
 
 
 ---
@@ -747,21 +716,21 @@ The plot demonstrates clear power state transitions corresponding to the configu
 
 **Active Inference State (1250 MHz AIE Clock):**
 
-- **Power Consumption:** ~2.7–3.0 W (AIE-TotalPower)
+- **Power Consumption:** ~4.0 W average (AIE-TotalPower)
 - **Duration:** Corresponds to the 200-inference and 100-inference phases
 - **Characteristics:** Stable power plateau with minor variations reflecting inference workload execution
-- **Peak Power:** Occasional spikes up to ~3.5–3.9 W observed during phase transitions or cache/memory access patterns
+- **Peak Power:** Occasional spikes up to ~4.6 W observed during phase transitions or cache/memory access patterns
 
 **Idle State (100 MHz AIE Clock):**
 
 - **Power Consumption:** ~0.5–0.6 W (AIE-TotalPower)
 - **Duration:** 2-second sleep periods
-- **Power Reduction:** **~80–82% reduction** compared to active inference state
+- **Power Reduction:** **~85% reduction** compared to active inference state
 - **Characteristics:** Sharp power drops clearly visible as vertical transitions in the plot
 
 **Key Observations:**
 
-1. **Repeating Pattern:** The power profile exhibits a periodic sawtooth pattern with multiple complete cycles over 120 seconds, matching the expected loop iterations. Each cycle consists of active inference phases (~2.7-3.0W) separated by low-power sleep periods (~0.5-0.6W).
+1. **Repeating Pattern:** The power profile exhibits a periodic sawtooth pattern with multiple complete cycles over 120 seconds, matching the expected loop iterations. Each cycle consists of active inference phases (~4.0W) separated by low-power sleep periods (~0.5-0.6W).
 2. **Transition Speed:** Power transitions between 1250 MHz and 100 MHz states occur rapidly (within 1-2 sampling periods of 83ms), demonstrating efficient AIE clock management via `xrt-smi`.
 3. **Power Efficiency:** The 100 MHz idle state achieves significant power savings while maintaining system responsiveness, validating the effectiveness of dynamic frequency scaling for NPU power management.
 4. **Measurement Quality:** The clean separation between active and idle power levels (no intermediate states) confirms proper synchronization between the inference application and power monitoring, with no contamination from application startup or shutdown phases.

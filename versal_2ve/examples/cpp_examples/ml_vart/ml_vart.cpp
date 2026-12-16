@@ -23,6 +23,7 @@
 
 #include <getopt.h>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <boost/program_options.hpp>
 #include <boost/property_tree/json_parser.hpp>
@@ -31,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -550,6 +552,9 @@ static std::string get_rounding_mode_string(vart::RoundingMode mode) {
  */
 class app_context {
  private:
+  /* Compiled batch sizes, queried per direction. For most models these are
+   * equal; asymmetric models (e.g. multi-camera fusion) have a smaller output
+   * batch than input batch, so the two sides must be sized independently. */
   size_t m_input_batch_size;
   size_t m_output_batch_size;
 
@@ -621,8 +626,8 @@ class app_context {
   void print_tensor_metadata() {
     APP_LOG(AppLogLevel::INFO, m_app_opt.app_log, "Number of input tensors: %zu", m_num_input_tensors);
     APP_LOG(AppLogLevel::INFO, m_app_opt.app_log, "Number of output tensors: %zu", m_num_output_tensors);
-    APP_LOG(AppLogLevel::INFO, m_app_opt.app_log, "Input batch size: %zu", m_input_batch_size);
-    APP_LOG(AppLogLevel::INFO, m_app_opt.app_log, "Output batch size: %zu", m_output_batch_size);
+    APP_LOG(AppLogLevel::INFO, m_app_opt.app_log, "Input batch size: %zu, Output batch size: %zu",
+            m_input_batch_size, m_output_batch_size);
 
     APP_LOG(AppLogLevel::INFO, m_app_opt.app_log, "Input Tensors Info:");
     for (size_t i = 0; i < m_input_tensors_info.size(); ++i) {
@@ -788,10 +793,18 @@ class app_context {
       /* Step 1: query tensor counts and batch size from the live runner. */
       m_num_input_tensors = m_runner->get_num_input_tensors();
       m_num_output_tensors = m_runner->get_num_output_tensors();
+      /* Query batch size per direction. Asymmetric models (e.g. multi-camera
+       * fusion) report output_batch_size < input_batch_size, so output tensors
+       * must be sized by the output side -- using the input batch for both
+       * over-allocates output batches and the runner rejects them. */
       m_input_batch_size = m_runner->get_batch_size(vart::TensorDirection::INPUT);
       m_output_batch_size = m_runner->get_batch_size(vart::TensorDirection::OUTPUT);
-      APP_LOG(AppLogLevel::DEBUG, m_app_opt.app_log, "Input batch size: %zu, Output batch size: %zu",
-              m_input_batch_size, m_output_batch_size);
+      if (m_input_batch_size == 0 || m_output_batch_size == 0) {
+        APP_LOG(AppLogLevel::ERROR, m_app_opt.app_log,
+                "Runner reported input_batch_size=%zu, output_batch_size=%zu (both must be non-zero)",
+                m_input_batch_size, m_output_batch_size);
+        return vart_app_status::FAILURE;
+      }
 
       /* Step 2: resolve effective per-tensor views. */
       if (!resolve_tensors_for_direction(vart::TensorDirection::INPUT, m_input_tensor_type,
@@ -1018,7 +1031,18 @@ class app_context {
           v.add_child("memory_layout_order", order_array);
         }
         v.put("dtype", get_data_type_string(info.data_type));
+        v.put("size", info.size);
         v.put("size_in_bytes", info.size_in_bytes);
+        v.put("allocation_size_in_bytes", info.allocation_size_in_bytes);
+
+        /* strides are per-dimension, in elements. */
+        ptree strides_array;
+        for (const auto& s : info.strides) {
+          ptree d;
+          d.put("", s);
+          strides_array.push_back(std::make_pair("", d));
+        }
+        v.add_child("strides", strides_array);
 
         if (is_quantized_dtype(info.data_type)) {
           auto qp_it = tensor_quant.find(info.name);
@@ -1111,7 +1135,11 @@ class app_context {
           print_shape(cpu.shape);
           std::cout << "  dtype=" << get_data_type_string(cpu.data_type);
           print_layout(cpu);
-          std::cout << "  size=" << cpu.size_in_bytes << "B";
+          std::cout << "  size=" << cpu.size;
+          std::cout << "  size_in_bytes=" << cpu.size_in_bytes;
+          std::cout << "  allocation_size_in_bytes=" << cpu.allocation_size_in_bytes;
+          std::cout << "  strides=";
+          print_shape(cpu.strides);
           print_quant(cpu);
           std::cout << "\n";
           auto hit = hw_idx.find(cpu.name);
@@ -1121,7 +1149,11 @@ class app_context {
             print_shape(hw.shape);
             std::cout << "  dtype=" << get_data_type_string(hw.data_type);
             print_layout(hw);
-            std::cout << "  size=" << hw.size_in_bytes << "B";
+            std::cout << "  size=" << hw.size;
+            std::cout << "  size_in_bytes=" << hw.size_in_bytes;
+            std::cout << "  allocation_size_in_bytes=" << hw.allocation_size_in_bytes;
+            std::cout << "  strides=";
+            print_shape(hw.strides);
             print_quant(hw);
             std::cout << "\n";
           }
@@ -1581,7 +1613,7 @@ class app_context {
    * @param actual_batch_size The actual number of frames processed
    * @return Status of the operation
    */
-  vart_app_status write_output_tensors(size_t frame_count, size_t actual_batch_size) {
+  vart_app_status write_output_tensors(size_t out_frame_base, size_t out_batch_count) {
     try {
       /* Write each tensor's batch data */
       for (size_t j = 0; j < m_num_output_tensors; ++j) {
@@ -1590,9 +1622,9 @@ class app_context {
         auto& file = m_output_files[j];
 
         /* Write all batch elements to the already-open file */
-        for (size_t i = 0; i < actual_batch_size; ++i) {
+        for (size_t i = 0; i < out_batch_count; ++i) {
           /* Calculate the offset based on absolute frame number */
-          size_t absolute_frame_number = frame_count + i;
+          size_t absolute_frame_number = out_frame_base + i;
           size_t offset = absolute_frame_number * tensor_size_in_bytes;
 
           file.seekp(offset, std::ios::beg);
@@ -1619,9 +1651,9 @@ class app_context {
         }
 
         APP_LOG(AppLogLevel::DEBUG, m_app_opt.app_log, "Wrote tensor %zu data for frames %zu-%zu to file: %s", j,
-                frame_count, frame_count + actual_batch_size - 1, m_output_file_paths[j].c_str());
-        std::cout << "Wrote tensor " << j << " data for frames " << frame_count << "-"
-                  << (frame_count + actual_batch_size - 1) << " to file: " << m_output_file_paths[j] << std::endl;
+                out_frame_base, out_frame_base + out_batch_count - 1, m_output_file_paths[j].c_str());
+        std::cout << "Wrote tensor " << j << " data for frames " << out_frame_base << "-"
+                  << (out_frame_base + out_batch_count - 1) << " to file: " << m_output_file_paths[j] << std::endl;
       }
     } catch (const std::exception& e) {
       APP_LOG(AppLogLevel::ERROR, m_app_opt.app_log, "Error writing output tensors: %s", e.what());
@@ -1645,8 +1677,8 @@ class app_context {
                              size_t iteration,
                              size_t total_frames,
                              double& total_inference_time) {
-    size_t frame_count = 0;         // Initialize input-side frame count
-    size_t output_frame_count = 0;  // Initialize output-side frame count (tracked separately, per direction)
+    size_t frame_count = 0;  // Initialize frame count (IFM side)
+    size_t output_frame_count = 0;  // OFM-side counter; advances by output batch per inference
     size_t num_full_batches = 0;
     size_t num_partial_batches = 0;
     APP_LOG(AppLogLevel::DEBUG, options.app_log, "Total frames to process: %zu", total_frames);
@@ -1661,22 +1693,17 @@ class app_context {
 
     while (frame_count < total_frames) {
       /* Calculate actual batch size for this iteration (handles partial batches at end) */
-      size_t actual_input_batch_size = std::min(m_input_batch_size, total_frames - frame_count);
-      bool is_partial_input_batch = (actual_input_batch_size < m_input_batch_size);
+      size_t actual_batch_size = std::min(m_input_batch_size, total_frames - frame_count);
+      bool is_partial_batch = (actual_batch_size < m_input_batch_size);
 
-      /* Input and output batch sizes are queried and used independently - every
-       * call writes the model's full declared output batch, regardless of the input side's
-       * batch size or whether this was a partial input batch. */
-      size_t actual_output_batch_size = m_output_batch_size;
-
-      if (is_partial_input_batch) {
+      if (is_partial_batch) {
         APP_LOG(AppLogLevel::INFO, options.app_log, "Processing partial batch: %zu frames (frame %zu-%zu of %zu)",
-                actual_input_batch_size, frame_count, frame_count + actual_input_batch_size - 1, total_frames);
+                actual_batch_size, frame_count, frame_count + actual_batch_size - 1, total_frames);
       }
 
       if (!m_app_opt.dry_run) {
         /* Populate input tensors for the current run */
-        if (vart_app_status::FAILURE == populate_input_tensors(frame_count, actual_input_batch_size)) {
+        if (vart_app_status::FAILURE == populate_input_tensors(frame_count, actual_batch_size)) {
           APP_LOG(AppLogLevel::ERROR, options.app_log, "Failed to populate input tensors at frame %zu", frame_count);
           return 1;
         }
@@ -1699,7 +1726,7 @@ class app_context {
       }
 
       /* Track batch statistics */
-      if (is_partial_input_batch) {
+      if (is_partial_batch) {
         num_partial_batches++;
       } else {
         num_full_batches++;
@@ -1709,19 +1736,21 @@ class app_context {
         /* Log batch completion before incrementing frame_count */
         APP_LOG(AppLogLevel::DEBUG, options.app_log,
                 "Completed batch: frames %zu-%zu (%zu frames), total processed: %zu/%zu", frame_count,
-                frame_count + actual_input_batch_size - 1, actual_input_batch_size,
-                frame_count + actual_input_batch_size, total_frames);
+                frame_count + actual_batch_size - 1, actual_batch_size, frame_count + actual_batch_size, total_frames);
 
-        frame_count += actual_input_batch_size;    // Increment input frame count by actual input batch size
-        output_frame_count += actual_output_batch_size;  // Kept in sync even though writing is skipped here
+        frame_count += actual_batch_size;  // Increment frame count by actual batch size
         /* Skip saving output tensors in dry run or benchmark mode */
         continue;
       }
 
+      /* Outputs: symmetric models (input batch == output batch) yield one output
+       * frame per input frame and honor partial batches; asymmetric models yield
+       * a fixed output_batch_size per inference regardless of the input batch. */
+      size_t out_count = (m_input_batch_size == m_output_batch_size) ? actual_batch_size : m_output_batch_size;
+
       /* Write output tensors to files */
-      if (vart_app_status::FAILURE == write_output_tensors(output_frame_count, actual_output_batch_size)) {
-        APP_LOG(AppLogLevel::ERROR, options.app_log, "Failed to write output tensors for frame %zu",
-                output_frame_count);
+      if (vart_app_status::FAILURE == write_output_tensors(output_frame_count, out_count)) {
+        APP_LOG(AppLogLevel::ERROR, options.app_log, "Failed to write output tensors for frame %zu", frame_count);
         close_output_files();  // Clean up on error
         return 1;
       }
@@ -1729,11 +1758,10 @@ class app_context {
       /* Log batch completion before incrementing frame_count */
       APP_LOG(AppLogLevel::DEBUG, options.app_log,
               "Completed batch: frames %zu-%zu (%zu frames), total processed: %zu/%zu", frame_count,
-              frame_count + actual_input_batch_size - 1, actual_input_batch_size,
-              frame_count + actual_input_batch_size, total_frames);
+              frame_count + actual_batch_size - 1, actual_batch_size, frame_count + actual_batch_size, total_frames);
 
-      frame_count += actual_input_batch_size;    // Increment input frame count by actual input batch size
-      output_frame_count += actual_output_batch_size;  // Increment output frame count by actual output batch size
+      frame_count += actual_batch_size;   // Increment IFM frame count by actual batch size
+      output_frame_count += out_count;     // Advance OFM counter by this inference's output frames
     }
 
     /* Log batch processing summary */
@@ -1756,22 +1784,57 @@ class app_context {
     return 0;
   }
 
+  /** Device batch (dp size) from the runner. This is not the batch in one tensor. */
+  size_t batch_size() const { return m_input_batch_size; }
+
   /**
-   * @brief Logs the average inference time based on the total frames, total inference time, and total runs.
+   * @brief Logs the average inference time per execute call and the throughput.
    * @param total_frames The total number of frames processed during inference.
    * @param total_inference_time The accumulated inference time in microseconds across all runs.
    * @param total_runs The total number of inference runs performed.
    */
   void log_average_inference_time(size_t total_frames, double total_inference_time, size_t total_runs) {
-    double avg_time_us = total_inference_time / (total_frames * total_runs);
-    /* avg_time_us is the amortized per-frame latency. A single inference call runs the model
-     * in parallel across dp_size (= m_input_batch_size) HW instances, so the average per-inference-call
-     * latency is avg_time_us * m_input_batch_size (reported as "ms/inference (dp_size=N)"). */
-    double avg_time_ms_per_batch = (avg_time_us * static_cast<double>(m_input_batch_size)) / 1000.0;
-    /* Throughput is frames processed per second. avg_time_us is already per-frame, so this is
-     * simply 1e6 / avg_time_us and is independent of the batch size. */
-    double throughput_fps = (avg_time_us > 0.0) ? (1.0e6 / avg_time_us) : 0.0;
-    print_perf_table({{"Average Inference Time", fmt_ms_per_inference(avg_time_ms_per_batch, m_input_batch_size)},
+    /* dp_size = m_input_batch_size; execute calls = ceil(total_frames / dp_size) * total_runs
+     * (a partial last batch is one call) */
+    size_t total_execute_calls = 0;
+    if (total_frames > 0 && m_input_batch_size > 0 && total_runs > 0) {
+      const size_t calls_per_run =
+          (total_frames / m_input_batch_size) + ((total_frames % m_input_batch_size) == 0 ? 0 : 1);
+      if (calls_per_run > 0 && total_runs <= std::numeric_limits<size_t>::max() / calls_per_run) {
+        total_execute_calls = calls_per_run * total_runs;
+      }
+    }
+    if (total_execute_calls == 0) {
+      APP_LOG(AppLogLevel::ERROR, m_app_opt.app_log,
+              "Cannot compute average inference time: total_frames=%zu, dp_size=%zu, total_runs=%zu",
+              total_frames, m_input_batch_size, total_runs);
+      return;
+    }
+    const double avg_time_us = total_inference_time / static_cast<double>(total_execute_calls);
+    const double avg_time_ms = avg_time_us / 1000.0;
+    /* FPS = execute_calls * dp_size * tensor_N * 1e6 / total_inference_time_us */
+    /* tensor_N is from the first input tensor; missing, zero, or unreadable uses 1 */
+    size_t tensor_n = 1;
+    if (!m_input_tensors_info.empty()) {
+      try {
+        const uint32_t n = get_batch_from_memory_layout(m_input_tensors_info[0]);
+        if (n > 0U) {
+          tensor_n = static_cast<size_t>(n);
+        }
+      } catch (const std::exception&) {
+        tensor_n = 1;
+      }
+    }
+    const double throughput_fps =
+        (total_inference_time > 0.0)
+            ? (static_cast<double>(total_execute_calls) * static_cast<double>(m_input_batch_size) *
+               static_cast<double>(tensor_n) * 1.0e6 / total_inference_time)
+            : 0.0;
+    APP_LOG(AppLogLevel::INFO, m_app_opt.app_log,
+            "Perf basis: user frames=%zu per run, runs=%zu, execute calls=%zu, dp_size=%zu, tensor_N=%zu "
+            "(FPS uses dp_size * tensor_N)",
+            total_frames, total_runs, total_execute_calls, m_input_batch_size, tensor_n);
+    print_perf_table({{"Average Inference Time", fmt_ms_per_inference(avg_time_ms, m_input_batch_size)},
                       {"Average Throughput", fmt_fps(throughput_fps)}});
   }
 };
@@ -2236,7 +2299,7 @@ int main(int argc, char* argv[]) {
                          ? static_cast<size_t>(options.frames)
                          : ifms_total_frames;  // Determine total frames to process
     } else {
-      total_frames = options.frames > 0 ? static_cast<size_t>(options.frames) : 1;
+      total_frames = options.frames > 0 ? static_cast<size_t>(options.frames) : runner->batch_size();
     }
 
     /* Allocate input tensors */

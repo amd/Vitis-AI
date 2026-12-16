@@ -31,6 +31,7 @@
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -179,11 +180,7 @@ inline void print_perf_table(const std::vector<PerfRow>& rows) {
  * +---------+------------+---------------------------------+------------------+
  * @endverbatim
  *
- * @note Pipeline throughput (FPS) = 1000 / pipeline_ms, i.e. one second
- * (1000 ms) divided by the average time to process one frame, where
- * pipeline_ms = PreProcess + Inference-per-frame + PostProcess (the enabled
- * per-frame stage latencies added together). All apps use this sequential
- * per-frame formula so the reported FPS is comparable across them.
+ * @note Inference time is per execute call; Pipeline time is per frame (per-frame apps: FPS = 1000 / pipeline_ms).
  *
  * @param headers           Column headers; their count defines the column count.
  * @param rows              Table rows; cells beyond the header count are ignored and
@@ -628,4 +625,259 @@ inline std::string get_file_extension_lowercase(const std::string& filename) {
   }
   /* Return an empty string if no extension is found */
   return "";
+}
+
+/*
+ * Batch stored in one tensor.
+ *
+ * vart::MemoryLayout is the layout enum only. The batch N is an element of
+ * the tensor shape, so the helper takes NpuTensorInfo (layout + shape) rather
+ * than MemoryLayout by itself. N-leading layouts use shape[0]. HCWNC4,
+ * HCWNC8, and HCWNC16 are [H, C/group, W, N, group], so the batch is shape[3].
+ * GENERIC, UNKNOWN, and an empty shape return 1. memory_layout_order is not
+ * searched: the header example and the model JSON files keep order value 0
+ * at the first slot.
+ *
+ * ONNX-only apps include this header and do not have vart-ml on the include
+ * path, so the helper is compiled in only when that header is visible.
+ */
+#if defined(__has_include)
+#  if __has_include(<vart/vart_npu_tensor.hpp>)
+#    include <vart/vart_npu_tensor.hpp>
+
+/**
+ * @brief Returns the batch in one tensor, read from its memory layout and shape.
+ *
+ * The parameter is vart::NpuTensorInfo. vart::MemoryLayout is only the layout
+ * enum, and the batch N is shape[0] or shape[3] depending on that layout.
+ *
+ * @param tensor Tensor metadata, including shape and memory layout.
+ * @return The batch in the tensor, or 1 when the layout does not say where it is.
+ */
+inline uint32_t get_batch_from_memory_layout(const vart::NpuTensorInfo& tensor) {
+  if (tensor.shape.empty()) {
+    return 1;
+  }
+  switch (tensor.memory_layout) {
+    case vart::MemoryLayout::NC:
+    case vart::MemoryLayout::NCH:
+    case vart::MemoryLayout::NHC:
+    case vart::MemoryLayout::NHW:
+    case vart::MemoryLayout::NWC:
+    case vart::MemoryLayout::NHWC:
+    case vart::MemoryLayout::NCHW:
+    case vart::MemoryLayout::NHWC4:
+    case vart::MemoryLayout::NHWC8:
+    case vart::MemoryLayout::NC4HW4:
+    case vart::MemoryLayout::NC8HW8:
+    case vart::MemoryLayout::NHW16C4WC:
+    case vart::MemoryLayout::NHW16WC4C:
+    case vart::MemoryLayout::NH2HWC4C:
+    case vart::MemoryLayout::NH2C4HWC:
+      return tensor.shape[0];
+    case vart::MemoryLayout::HCWNC4:
+    case vart::MemoryLayout::HCWNC8:
+    case vart::MemoryLayout::HCWNC16:
+      return tensor.shape[3];
+    case vart::MemoryLayout::GENERIC:
+      return 1;
+    default:
+      return 1;
+  }
+}
+#  endif
+#endif
+
+/* Board path written by setup_overlay.sh next to x_plus_ml.xclbin. */
+inline constexpr const char* kBoardImageProcessingCfgPath = "/run/media/mmcblk0p1/image_processing.cfg";
+
+/* Image-processing memory banks.
+ *
+ * Image-processing applications allocate their preprocess VideoFrames on the
+ * XRT group indexes in image_processing.cfg. A JSON in-mem-bank or
+ * out-mem-bank overrides that key. Applications that only allocate NPU
+ * buffers should use the VART-ML allocator instead of this helper.
+ */
+struct ImageProcessingMemBanks {
+  uint8_t in_mem_bank;
+  uint8_t out_mem_bank;
+};
+
+/* Keys actually present in image_processing.cfg. A missing key is not an error here. */
+struct ImageProcessingMemBankFile {
+  bool has_in_mem_bank = false;
+  bool has_out_mem_bank = false;
+  uint8_t in_mem_bank = 0;
+  uint8_t out_mem_bank = 0;
+};
+
+inline std::string trim_cfg_copy(const std::string& text) {
+  size_t begin = 0;
+  while (begin < text.size() && std::isspace(static_cast<unsigned char>(text[begin]))) {
+    ++begin;
+  }
+  size_t end = text.size();
+  while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1]))) {
+    --end;
+  }
+  return text.substr(begin, end - begin);
+}
+
+/**
+ * @brief JSON in-mem-bank / out-mem-bank wins over the same key in the cfg.
+ *
+ * The cfg file must already have been opened. A key missing from both the JSON
+ * and the cfg throws. When allow_json is false, a missing cfg key throws
+ * without mentioning a JSON config.
+ */
+inline uint8_t resolve_preprocess_mem_bank(bool json_present, uint8_t json_value, bool cfg_present,
+                                           uint8_t cfg_value, const char* key, const std::string& cfg_path,
+                                           bool allow_json) {
+  if (json_present) {
+    return json_value;
+  }
+  if (cfg_present) {
+    return cfg_value;
+  }
+  if (allow_json) {
+    throw std::runtime_error(std::string(key) + " is not set in [mem-bank] of \"" + cfg_path +
+                             "\" and is not set in the JSON config.");
+  }
+  throw std::runtime_error(std::string(key) + " is not set in [mem-bank] of \"" + cfg_path + "\".");
+}
+
+/**
+ * @brief Reads an optional integer memory-bank key from a Boost property tree.
+ *
+ * A missing key returns false. A value outside 0..255 throws.
+ */
+template <typename Tree>
+inline bool read_json_mem_bank(const Tree& tree, const char* key, uint8_t& value) {
+  if (!tree.get_child_optional(std::string(key))) {
+    return false;
+  }
+  const int parsed = tree.template get<int>(key);
+  if (parsed < 0 || parsed > 255) {
+    throw std::runtime_error(std::string(key) + " value " + std::to_string(parsed) +
+                             " is out of range. Expected an integer from 0 to 255.");
+  }
+  value = static_cast<uint8_t>(parsed);
+  return true;
+}
+
+/**
+ * @brief Reads [mem-bank] from image_processing.cfg.
+ *
+ * The file is opened even when the JSON sets both banks. A missing file is an
+ * error. A missing key is reported by the corresponding has_* flag. A value
+ * that is not an integer in 0..255 throws.
+ *
+ * @param path Path of the image_processing.cfg on the board.
+ */
+inline ImageProcessingMemBankFile read_image_processing_mem_banks(const std::string& path) {
+  std::ifstream cfg(path);
+  if (!cfg) {
+    throw std::runtime_error("image_processing.cfg not found at \"" + path + "\".");
+  }
+
+  ImageProcessingMemBankFile result;
+
+  bool in_section = false;
+  std::string line;
+  while (std::getline(cfg, line)) {
+    const auto comment = line.find('#');
+    if (comment != std::string::npos) {
+      line = line.substr(0, comment);
+    }
+    line = trim_cfg_copy(line);
+    if (line.empty()) {
+      continue;
+    }
+    if (line.front() == '[') {
+      in_section = (line == "[mem-bank]");
+      continue;
+    }
+    if (!in_section) {
+      continue;
+    }
+    const auto colon = line.find(':');
+    if (colon == std::string::npos) {
+      continue;
+    }
+    const std::string key = trim_cfg_copy(line.substr(0, colon));
+    const std::string value = trim_cfg_copy(line.substr(colon + 1));
+    if (key != "in-mem-bank" && key != "out-mem-bank") {
+      continue;
+    }
+    try {
+      size_t consumed = 0;
+      const unsigned long parsed = std::stoul(value, &consumed);
+      if (consumed != value.size() || parsed > 255ul) {
+        throw std::invalid_argument("out of range");
+      }
+      if (key == "in-mem-bank") {
+        result.in_mem_bank = static_cast<uint8_t>(parsed);
+        result.has_in_mem_bank = true;
+      } else {
+        result.out_mem_bank = static_cast<uint8_t>(parsed);
+        result.has_out_mem_bank = true;
+      }
+    } catch (const std::exception&) {
+      throw std::runtime_error("Invalid " + key + " value \"" + value + "\" in " + path +
+                               ". Expected an integer from 0 to 255.");
+    }
+  }
+  return result;
+}
+
+/**
+ * @brief Reads both [mem-bank] keys from image_processing.cfg.
+ *
+ * A missing file, a missing key, or a value that is not an integer in 0..255
+ * throws. Use read_image_processing_mem_banks() when a JSON key may override
+ * a missing cfg key.
+ *
+ * @param path Path of the image_processing.cfg on the board.
+ * @return The input and output memory-group indexes from that file.
+ */
+inline ImageProcessingMemBanks load_image_processing_mem_banks(const std::string& path) {
+  const ImageProcessingMemBankFile file = read_image_processing_mem_banks(path);
+  return ImageProcessingMemBanks{
+      resolve_preprocess_mem_bank(false, 0, file.has_in_mem_bank, file.in_mem_bank, "in-mem-bank", path, false),
+      resolve_preprocess_mem_bank(false, 0, file.has_out_mem_bank, file.out_mem_bank, "out-mem-bank", path, false)};
+}
+
+/* Result of applying a JSON override on top of image_processing.cfg. */
+struct ResolvedImageProcessingMemBanks {
+  std::string cfg_path;
+  uint8_t in_mem_bank;
+  uint8_t out_mem_bank;
+  bool in_from_json;
+  bool out_from_json;
+};
+
+/**
+ * @brief Resolves preprocess memory banks for an image-processing application.
+ *
+ * Opens the cfg at preprocess-config.kernel-config, or
+ * kBoardImageProcessingCfgPath when that field is absent. The file must exist
+ * even when the JSON sets both banks. A JSON key wins over the same cfg key.
+ * A key missing from both throws.
+ */
+template <typename Tree>
+inline ResolvedImageProcessingMemBanks resolve_image_processing_mem_banks(const Tree& config) {
+  ResolvedImageProcessingMemBanks resolved;
+  uint8_t json_in = 0;
+  uint8_t json_out = 0;
+  resolved.in_from_json = read_json_mem_bank(config, "preprocess-config.in-mem-bank", json_in);
+  resolved.out_from_json = read_json_mem_bank(config, "preprocess-config.out-mem-bank", json_out);
+  resolved.cfg_path = config.template get<std::string>("preprocess-config.kernel-config",
+                                                       std::string(kBoardImageProcessingCfgPath));
+  const ImageProcessingMemBankFile cfg_banks = read_image_processing_mem_banks(resolved.cfg_path);
+  resolved.in_mem_bank = resolve_preprocess_mem_bank(resolved.in_from_json, json_in, cfg_banks.has_in_mem_bank,
+                                                     cfg_banks.in_mem_bank, "in-mem-bank", resolved.cfg_path, true);
+  resolved.out_mem_bank =
+      resolve_preprocess_mem_bank(resolved.out_from_json, json_out, cfg_banks.has_out_mem_bank, cfg_banks.out_mem_bank,
+                                  "out-mem-bank", resolved.cfg_path, true);
+  return resolved;
 }

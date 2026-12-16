@@ -1,0 +1,27 @@
+/* x1x4 reserved memory, default layout: the x1x4 base platform (MIPI=0),
+ * which is built without the VCU2 codec. x1x4 platforms that have the codec
+ * use custom_x1x4_vcu2.dtsi instead; see device-tree.bbappend.
+ *
+ * There is no codec, so there is no vcu2_pool: the 8 GiB default pool starts
+ * at the base of DDR_CH1 (0x500_0000_0000) and 8 GiB remains above it for
+ * ordinary Linux allocations. */
+&{/reserved-memory} {
+
+	/delete-node/ cma_reserved@800000000;
+	/delete-node/ cma_reserved@50000000000;
+	/delete-node/ cma_reserved@60000000000;
+
+	app_bank0: buffer@50000000000 {
+		reg = <0x500 0x00000000 0x02 0x00000000>;
+		compatible = "shared-dma-pool";
+		reusable;
+		linux,cma-default;
+	};
+
+};
+
+&{/__symbols__} {
+	/delete-property/ cma_reserved_800000000;
+	/delete-property/ cma_reserved_50000000000;
+	/delete-property/ cma_reserved_60000000000;
+};

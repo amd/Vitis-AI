@@ -1,0 +1,7 @@
+{
+  "source": "/path/to/vitis-ai/versal_2ve/reference_design/vek385/rev-b",
+  "xdc": "Place your .xdc file in a folder and set this field to the file or the folder when it contains one .xdc file. Leave blank to use the FMC already in the Vitis source.",
+  "fmc_drivers": "Create a folder, place your FMC driver source files in it, and set this field to that folder. Leave blank to use the FMC already in the Vitis source.",
+  "camera_drivers": "Create a folder, place your camera driver source files in it, and set this field to that folder. Leave blank, with tuning_files blank, to use the camera already in the Vitis source.",
+  "tuning_files": "Create a folder, place one directory per sensor in it, and set this field to that folder. Leave blank, with camera_drivers blank, to use the camera already in the Vitis source."
+}

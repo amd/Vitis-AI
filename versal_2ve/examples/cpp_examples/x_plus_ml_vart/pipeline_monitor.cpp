@@ -126,8 +126,8 @@ static bool handle_inference_completion(AppContext* ctx,
         npu_output.frame_index = completion.frame_index;
         npu_output.inference_output.clear();  // No tensor data for postproc path
 
-        // Extract actual batch size from completion (supports partial batches)
-        actual_batch_size = completion.batch_size;
+        // Extract actual frames consumed from completion (supports partial batches)
+        actual_batch_size = completion.src_frames_consumed;
 
         APP_LOG(AppLogLevel::DEBUG, log_level,
                 "Got postprocess completion for instance %u: iter=%ld, frame=%d, batch_size=%u", inst_index,
@@ -159,8 +159,8 @@ static bool handle_inference_completion(AppContext* ctx,
         }
       }
 
-      // Extract actual batch size from inference output
-      actual_batch_size = static_cast<uint32_t>(npu_output.inference_output.size());
+      // Track the input frame count for pipeline completion accounting.
+      actual_batch_size = npu_output.src_frames_consumed;
 
       APP_LOG(AppLogLevel::DEBUG, log_level, "Got inference result from instance %u: iter=%ld, frame=%d, batch_size=%u",
               inst_index, npu_output.iteration_number, npu_output.frame_index, actual_batch_size);

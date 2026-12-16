@@ -1,0 +1,86 @@
+From: Rohit Consul <rohit.consul@amd.com>
+Subject: [PATCH] al_riscv: map exported dma-bufs for the importing device
+
+codec_dmabuf_map() returns the scatterlist without mapping it on kernels
+6.2 and newer. The addresses it carries are written once in
+codec_dmabuf_attach(), where every entry is given buffer->dma_handle --
+the codec's own DMA address, and the base of the buffer rather than the
+address of that entry. An importing device therefore programs addresses
+that were never translated for it.
+
+On a design where the codec reaches DDR through an address remap this is
+fatal: the pool is at a different address for the codec than for everyone
+else, so the importer reads unrelated memory. The frames themselves are
+correct -- writing the decoder's output straight to a file byte-matches a
+software decode of the same stream -- but a display shows corruption and
+a hardware scaler produces garbage even when asked for a no-op.
+
+Copy only the pages in attach(), and let dma_map_sg_attrs() produce the
+addresses against the attaching device in map(), which is what the
+pre-6.2 branch already does. That also removes the per-entry base-address
+bug, since each address now comes from its own page.
+
+Tear the mapping down in detach(). codec_dmabuf_unmap() stays a no-op
+because the mapping is cached across map/unmap calls and keyed on
+dma_dir, matching videobuf2-dma-contig, which this exporter follows.
+
+Upstream-Status: Pending
+Signed-off-by: Rohit Consul <rohit.consul@amd.com>
+---
+diff --git a/al_riscv/al_dmabuf.c b/al_riscv/al_dmabuf.c
+index 9f100e0..b681442 100644
+--- a/al_riscv/al_dmabuf.c
++++ b/al_riscv/al_dmabuf.c
+@@ -64,12 +64,12 @@ static int codec_dmabuf_attach(struct dma_buf *dbuf, struct device *dev,
+ 	wr = sgt->sgl;
+ 
+ 	for (i = 0; i < sgt->orig_nents; ++i) {
++		/* Copy the pages only. The DMA addresses must be produced by
++		 * dma_map_sg_attrs() against the IMPORTING device in
++		 * codec_dmabuf_map(): buffer->dma_handle is the codec's own
++		 * address and is not valid for any other device, and it is the
++		 * base of the buffer rather than the address of this entry. */
+ 		sg_set_page(wr, sg_page(rd), rd->length, rd->offset);
+-		/* map the scatter gather list. As the mapping is coherent we only add
+-		 * the dma address and the dma length in the scatterlist without doing
+-		 * the costly cache invalidation */
+-		sg_dma_address(wr) = dinfo->buffer->dma_handle;
+-		sg_dma_len(wr) = rd->length;
+ 		rd = sg_next(rd);
+ 		wr = sg_next(wr);
+ 	}
+@@ -92,6 +92,13 @@ static void codec_dmabuf_detach(struct dma_buf *dbuf,
+ 
+ 	sgt = &attach->sgt;
+ 
++	/* Release the cached mapping. codec_dmabuf_unmap() is deliberately a
++	 * no-op: the mapping is kept across map/unmap calls and keyed on
++	 * dma_dir, so detach is where it has to be torn down. */
++	if (attach->dma_dir != DMA_NONE)
++		dma_unmap_sg_attrs(db_attach->dev, sgt->sgl, sgt->orig_nents,
++				   attach->dma_dir, DMA_ATTR_SKIP_CPU_SYNC);
++
+ 	sg_free_table(sgt);
+ 	kfree(attach);
+ 	db_attach->priv = NULL;
+@@ -109,6 +116,20 @@ static struct sg_table *codec_dmabuf_map(struct dma_buf_attachment *db_attach,
+ 	if (attach->dma_dir == dma_dir)
+ 		return sgt;
+ 
++	if (attach->dma_dir != DMA_NONE) {
++		dma_unmap_sg_attrs(db_attach->dev, sgt->sgl, sgt->orig_nents,
++				   attach->dma_dir, DMA_ATTR_SKIP_CPU_SYNC);
++		attach->dma_dir = DMA_NONE;
++	}
++
++	sgt->nents = dma_map_sg_attrs(db_attach->dev, sgt->sgl, sgt->orig_nents,
++				      dma_dir, DMA_ATTR_SKIP_CPU_SYNC);
++
++	if (!sgt->nents) {
++		pr_err("failed to map scatterlist\n");
++		return ERR_PTR(-EIO);
++	}
++
+ 	attach->dma_dir = dma_dir;
+ #else
+ 	struct mutex *lock = &db_attach->dmabuf->lock;

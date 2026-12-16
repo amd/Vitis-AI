@@ -1,0 +1,869 @@
+#!/usr/bin/expect -f
+#
+# vek385-flash-ospi.exp -- Unattended OSPI programming on VEK385
+#
+# VEK385-only (xc2ve3858, 258 MiB NOR). No Enter prompt. Boot-mode
+# jumpers are not used: the script writes BOOT_MODE_USER, issues one
+# `dev reset`, programs BOOT.bin over JTAG, then writes OSPI from U-Boot.
+#
+# Do not use this script on VEK385. Use vek385-flash-ospi.exp instead.
+#
+# Prerequisites:
+#   - Board powered on and connected via USB (JTAG + serial)
+#   - Vivado 2026.1 (XSDB)
+#   - expect (sudo apt install expect)
+#
+# Usage:
+#   ./vek385-flash-ospi.exp --vivado-dir <path> --boot-images <path> [options]
+#
+
+# ---------------------------------------------------------------------------
+# Defaults -- VEK385 only
+# ---------------------------------------------------------------------------
+set vivado_dir ""
+set boot_images ""
+set serial_port ""
+set xsdb_port "3121"
+
+set ospi_image ""
+set boot_bin "BOOT.bin"
+set target_filter "*xc2ve3858*"
+
+set flash_max   0x10000000
+
+set timestamp [clock format [clock seconds] -format "%Y%m%d_%H%M%S"]
+set log_path "[pwd]/vek385-flash-ospi_${timestamp}.log"
+set dry_run false
+
+set uboot_prompt "versal2>|=>"
+
+set timeout_boot 120
+set timeout_dow 120
+set timeout_sf 60
+set timeout_flash 600
+
+set xsdb_id -1
+set serial_id -1
+set serial_fd ""
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+proc usage {{code 0}} {
+    puts "Usage: vek385-flash-ospi.exp --vivado-dir <path> --boot-images <path> \[options\]"
+    puts ""
+    puts "Program OSPI on VEK385 (xc2ve3858, 258 MiB)"
+    puts ""
+    puts "Required:"
+    puts "  --vivado-dir <path>    Vivado installation directory"
+    puts "                         (or set VIVADO_INSTALL_DIR env var)"
+    puts "  --boot-images <path>   Path to boot_images directory"
+    puts ""
+    puts "Options:"
+    puts "  --serial-port <dev>    Serial port device (default: auto-detect)"
+    puts "  --xsdb-port <port>     XSDB port number (default: 3121)"
+    puts "  --ospi-image <file>    OSPI image filename (default: auto-detect *ospi*.bin)"
+    puts "  --boot-bin <file>      Boot binary filename (default: BOOT.bin)"
+    puts "  --log-file <path>      Log file path (default: ./vek385-flash-ospi_<timestamp>.log)"
+    puts "  --dry-run              Validate paths and settings without touching hardware"
+    puts "  --help                 Show this help message"
+    puts ""
+    puts "Exit codes:"
+    puts "  0    OSPI Written: OK"
+    puts "  1    Failed"
+    puts "  130  Interrupted (SIGINT)"
+    puts "  143  Terminated (SIGTERM)"
+    exit $code
+}
+
+proc flash_max_mb {} {
+    global flash_max
+    return [expr {$flash_max / 1048576}]
+}
+
+proc flash_max_hex {} {
+    global flash_max
+    return [format "0x%X" $flash_max]
+}
+
+for {set i 0} {$i < $argc} {incr i} {
+    set arg [lindex $argv $i]
+    switch -- $arg {
+        "--vivado-dir" {
+            incr i
+            set vivado_dir [lindex $argv $i]
+        }
+        "--boot-images" {
+            incr i
+            set boot_images [lindex $argv $i]
+        }
+        "--serial-port" {
+            incr i
+            set serial_port [lindex $argv $i]
+        }
+        "--xsdb-port" {
+            incr i
+            set xsdb_port [lindex $argv $i]
+        }
+        "--ospi-image" {
+            incr i
+            set ospi_image [lindex $argv $i]
+        }
+        "--boot-bin" {
+            incr i
+            set boot_bin [lindex $argv $i]
+        }
+        "--log-file" {
+            incr i
+            set log_path [lindex $argv $i]
+        }
+        "--dry-run" {
+            set dry_run true
+        }
+        "--help" {
+            usage
+        }
+        default {
+            puts "ERROR: Unknown option: $arg"
+            usage 1
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+proc step {msg} {
+    puts ""
+    puts "========================================================================"
+    puts "  $msg"
+    puts "========================================================================"
+}
+
+proc info_msg {msg} {
+    puts "  \[INFO\]  $msg"
+}
+
+proc error_exit {msg} {
+    global log_path
+    puts ""
+    puts "  \[ERROR\] $msg"
+    if {$log_path ne "" && [file exists $log_path]} {
+        puts "           Log: $log_path"
+    }
+    puts ""
+    cleanup
+    exit 1
+}
+
+proc log_write {msg} {
+    global log_path
+    set fd [open $log_path a]
+    puts $fd $msg
+    close $fd
+}
+
+proc check_image_fits {} {
+    global file_bytes flash_max ospi_image
+    if {$file_bytes != $flash_max} {
+        set cap_mb [flash_max_mb]
+        puts "ERROR: $ospi_image must be exactly ${cap_mb} MiB ($flash_max bytes), got $file_bytes"
+        exit 1
+    }
+}
+
+# Close xsdb and serial. Do not reset the board (leave TAP state for the log).
+proc cleanup {} {
+    global xsdb_id serial_id serial_fd log_path
+
+    log_user 1
+
+    if {$xsdb_id != -1} {
+        catch {
+            set ::spawn_id $xsdb_id
+            send "exit\r"
+            expect {
+                -timeout 5 eof {}
+                timeout {}
+            }
+        }
+        catch { close -i $xsdb_id }
+        catch { wait -i $xsdb_id }
+        set xsdb_id -1
+    }
+
+    if {$serial_id != -1} {
+        catch { close -i $serial_id }
+        catch { wait -i $serial_id }
+        set serial_id -1
+        set serial_fd ""
+    }
+
+    catch { log_file }
+    catch { exec sed -i -e {s/\r//g} -e {s/\x1b\[[0-9;]*[a-zA-Z]//g} -e {s/\x08//g} $log_path }
+}
+
+trap {
+    puts ""
+    puts "  Interrupted."
+    cleanup
+    exit 130
+} SIGINT
+
+trap {
+    puts "  Terminated."
+    cleanup
+    exit 143
+} SIGTERM
+
+# Processes holding $port: fuser (this user) plus ps (any user).
+proc serial_holder_lines {port} {
+    set lines {}
+    array set seen {}
+    set mypid [pid]
+    set base [file tail $port]
+
+    if {![catch {exec fuser $port} fuser_out]} {
+        foreach tok [regexp -all -inline {\d+} $fuser_out] {
+            if {$tok eq $mypid || [info exists seen($tok)]} {
+                continue
+            }
+            set seen($tok) 1
+            set user "?"
+            set args ""
+            catch { set user [string trim [exec ps -o user= -p $tok]] }
+            catch { set args [string trim [exec ps -o args= -p $tok]] }
+            lappend lines "$user $tok $args"
+        }
+    }
+
+    if {![catch {exec ps -e -o pid=,user=,args=} ps_out]} {
+        foreach line [split $ps_out "\n"] {
+            set line [string trim $line]
+            if {$line eq ""} {
+                continue
+            }
+            if {![regexp {^(\d+)\s+(\S+)\s+(.*)$} $line -> spid user args]} {
+                continue
+            }
+            if {$spid eq $mypid || [info exists seen($spid)]} {
+                continue
+            }
+            set match 0
+            if {[string match "*$port*" $args]} {
+                set match 1
+            } elseif {[regexp "(^|\\s|/)${base}(\\s|$|,)" $args]} {
+                set match 1
+            }
+            if {$match} {
+                set seen($spid) 1
+                lappend lines "$user $spid $args"
+            }
+        }
+    }
+
+    return $lines
+}
+
+proc parse_jtag_status_fields {st} {
+    set boot_mode ""
+    set sbi ""
+    regexp -nocase {BOOT MODE[^\n]*[:=]\s*(\d+)} $st -> boot_mode
+    regexp -nocase {SBI JTAG ENABLED[^\n]*[:=]\s*(\d+)} $st -> sbi
+    if {$sbi eq ""} {
+        regexp -nocase {SBI JTAG ENABLED\s+(\d+)} $st -> sbi
+    }
+    return [list $boot_mode $sbi]
+}
+
+# ---------------------------------------------------------------------------
+# Validate required arguments
+# ---------------------------------------------------------------------------
+if {$vivado_dir eq ""} {
+    if {[info exists ::env(VIVADO_INSTALL_DIR)]} {
+        set vivado_dir $::env(VIVADO_INSTALL_DIR)
+    } else {
+        puts "ERROR: Vivado installation directory is required."
+        puts "       Use --vivado-dir <path> or set VIVADO_INSTALL_DIR env var."
+        puts ""
+        usage 1
+    }
+}
+
+set vivado_dir [file normalize $vivado_dir]
+
+set settings_sh "$vivado_dir/Vitis/settings64.sh"
+if {![file exists $settings_sh]} {
+    set settings_sh "$vivado_dir/settings64.sh"
+    if {![file exists $settings_sh]} {
+        puts "ERROR: Cannot find settings64.sh in $vivado_dir"
+        puts "       Checked: $vivado_dir/Vitis/settings64.sh"
+        puts "       Checked: $vivado_dir/settings64.sh"
+        exit 1
+    }
+}
+
+if {$boot_images eq ""} {
+    puts "ERROR: Boot images directory is required."
+    puts "       Use --boot-images <path>."
+    puts ""
+    usage 1
+}
+
+if {![file isdirectory $boot_images]} {
+    puts "ERROR: Boot images directory not found: $boot_images"
+    exit 1
+}
+
+set boot_images [file normalize $boot_images]
+
+if {![file exists "$boot_images/$boot_bin"]} {
+    puts "ERROR: $boot_bin not found in $boot_images"
+    exit 1
+}
+
+if {$ospi_image eq ""} {
+    set candidates [glob -nocomplain -directory $boot_images "*ospi*.bin"]
+    if {[llength $candidates] == 1} {
+        set ospi_image [file tail [lindex $candidates 0]]
+        info_msg "OSPI image: $ospi_image"
+    } elseif {[llength $candidates] > 1} {
+        puts "ERROR: Multiple OSPI images found in $boot_images:"
+        foreach f $candidates { puts "         [file tail $f]" }
+        puts "       Use --ospi-image <file> to select one."
+        exit 1
+    } else {
+        puts "ERROR: No *ospi*.bin file found in $boot_images"
+        puts "       Use --ospi-image <file>."
+        exit 1
+    }
+}
+
+if {![file exists "$boot_images/$ospi_image"]} {
+    puts "ERROR: $ospi_image not found in $boot_images"
+    exit 1
+}
+
+set file_bytes [file size "$boot_images/$ospi_image"]
+if {$file_bytes == 0} {
+    puts "ERROR: $ospi_image is empty (0 bytes)"
+    exit 1
+}
+check_image_fits
+set flash_size $file_bytes
+set flash_size_hex [format "0x%X" $flash_size]
+set flash_size_mb  [format "%.1f" [expr {$flash_size / 1048576.0}]]
+
+# ---------------------------------------------------------------------------
+# Auto-detect serial port (VEK385)
+# ---------------------------------------------------------------------------
+proc detect_vek385_serial_port {} {
+    set all_ports {}
+    set vek385_named {}
+    set ftdi_iface01 {}
+
+    foreach dev [lsort [glob -nocomplain /dev/ttyUSB*]] {
+        set model ""
+        set iface_num ""
+        set vendor ""
+        catch {
+            set udev_out [exec udevadm info -q property --name=$dev 2>/dev/null]
+            foreach line [split $udev_out "\n"] {
+                if {[regexp {^ID_MODEL=(.+)} $line -> val]} {
+                    set model $val
+                }
+                if {[regexp {^ID_USB_INTERFACE_NUM=(.+)} $line -> val]} {
+                    set iface_num $val
+                }
+                if {[regexp {^ID_VENDOR_ID=(.+)} $line -> val]} {
+                    set vendor $val
+                }
+                if {$vendor eq "" && [regexp {^ID_USB_VENDOR_ID=(.+)} $line -> val]} {
+                    set vendor $val
+                }
+            }
+        }
+        lappend all_ports [list $dev $model $iface_num $vendor]
+
+        if {$iface_num eq "01" && (
+                [string match -nocase "*2VE3588*" $model] ||
+                [string match -nocase "*VEK385*" $model] ||
+                [string match -nocase "*RAVE-2*" $model])} {
+            lappend vek385_named $dev
+        }
+        if {[string equal -nocase $vendor "0403"] && $iface_num eq "01"} {
+            lappend ftdi_iface01 $dev
+        }
+    }
+
+    if {[llength $vek385_named] > 1} {
+        puts "ERROR: Multiple VEK385 serial ports detected:"
+        foreach d $vek385_named { puts "         $d" }
+        puts "       Use --serial-port <dev>."
+        exit 1
+    }
+    if {[llength $vek385_named] == 1} {
+        return [lindex $vek385_named 0]
+    }
+    if {[llength $ftdi_iface01] == 1} {
+        return [lindex $ftdi_iface01 0]
+    }
+
+    if {[llength $all_ports] > 0} {
+        puts "  USB serial devices found (no unique VEK385 console detected):"
+        foreach p $all_ports {
+            puts "    [lindex $p 0]  model=[lindex $p 1]  iface=[lindex $p 2]  vendor=[lindex $p 3]"
+        }
+    }
+    return ""
+}
+
+if {$serial_port eq ""} {
+    set serial_port [detect_vek385_serial_port]
+    if {$serial_port eq ""} {
+        puts "ERROR: Cannot auto-detect serial port."
+        puts "       Available /dev/ttyUSB* devices:"
+        foreach d [lsort [glob -nocomplain /dev/ttyUSB*]] {
+            puts "         $d"
+        }
+        puts "       Use --serial-port <dev>."
+        exit 1
+    }
+    info_msg "Serial port: $serial_port"
+}
+
+if {![file exists $serial_port]} {
+    puts "ERROR: Serial port $serial_port not found."
+    puts "       Check USB connection and use --serial-port if needed."
+    exit 1
+}
+
+set holders [serial_holder_lines $serial_port]
+if {[llength $holders] > 0} {
+    puts "ERROR: Serial port $serial_port is in use:"
+    foreach h $holders {
+        puts "         $h"
+    }
+    puts "       Close that session (any user on this host) and rerun."
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Print configuration (log file only after a real run starts)
+# ---------------------------------------------------------------------------
+puts ""
+puts "========================================================================"
+puts "  VEK385 OSPI Flash"
+puts "  xc2ve3858, 128 MiB"
+puts "========================================================================"
+puts ""
+puts "  Vivado:       $vivado_dir"
+puts "  Boot images:  $boot_images"
+puts "  BOOT.bin:     $boot_bin"
+puts "  OSPI image:   $ospi_image ($flash_size_mb MB)"
+puts "  Serial port:  $serial_port"
+puts "  Log file:     $log_path"
+if {$dry_run} {
+    puts "  Mode:         DRY RUN"
+}
+
+if {$dry_run} {
+    puts ""
+    puts "  Paths look valid. Re-run without --dry-run to flash."
+    puts ""
+    exit 0
+}
+
+log_file -noappend $log_path
+log_user 1
+
+# ---------------------------------------------------------------------------
+# XSDB command helper
+# ---------------------------------------------------------------------------
+proc xsdb_cmd {cmd {timeout_val 30}} {
+    global xsdb_id
+    set ::spawn_id $xsdb_id
+
+    set ::timeout 0
+    expect {
+        -re ".+" { exp_continue }
+        timeout {}
+        eof {
+            error_exit "XSDB ended before: $cmd"
+        }
+    }
+
+    send -- "$cmd\r"
+
+    set echo_re [regsub -all {[][*+?{}()|.^$\\]} $cmd {\\&}]
+    set ::timeout $timeout_val
+    expect {
+        -re "$echo_re\[\r\n]+" {}
+        timeout {
+            error_exit "Timed out waiting for XSDB to echo: $cmd"
+        }
+        eof {
+            error_exit "XSDB ended during: $cmd"
+        }
+    }
+
+    set response ""
+    expect {
+        -re "(.*)xsdb%" {
+            set response $expect_out(1,string)
+        }
+        timeout {
+            error_exit "Timed out on XSDB command: $cmd"
+        }
+        eof {
+            error_exit "XSDB ended during: $cmd"
+        }
+    }
+
+    if {[regexp -line -nocase {^\s*error:?\s+(.+)} $response -> errmsg]} {
+        error_exit "XSDB error on '$cmd': [string trim $errmsg]"
+    }
+    if {[regexp -nocase {no targets found} $response]} {
+        error_exit "No JTAG target found. Check that the board is powered and USB/JTAG is connected."
+    }
+    if {[regexp -nocase {cannot\s+connect|connection refused} $response]} {
+        error_exit "Cannot connect to hw_server. Close other xsdb/zboard sessions, then rerun. Do not power cycle."
+    }
+    if {[regexp -nocase {invalid target} $response]} {
+        error_exit "XSDB has no JTAG target. Check USB/JTAG, then rerun. Do not power cycle."
+    }
+    if {[regexp -line -nocase {^\s*Memory (read|write) error} $response] ||
+        [regexp -line -nocase {^\s*AHB AP transaction} $response]} {
+        error_exit "JTAG memory access failed.\n           Power-cycle the board, wait for serial activity, then rerun."
+    }
+    if {[regexp -nocase {ROM in error state} $response]} {
+        error_exit "device program failed: ROM in error state.\n           Power-cycle the board, wait for serial activity, then rerun."
+    }
+
+    set trimmed [string trim $response]
+    if {$trimmed ne ""} {
+        log_write "--- XSDB: $cmd\n$trimmed"
+    } else {
+        log_write "--- XSDB: $cmd"
+    }
+
+    return $response
+}
+
+proc uboot_cmd {cmd {timeout_val 60}} {
+    global serial_id uboot_prompt
+    set ::spawn_id $serial_id
+    set ::timeout $timeout_val
+
+    send "$cmd\r"
+
+    set response ""
+    expect {
+        -re "(.*?)($uboot_prompt)" {
+            set response $expect_out(1,string)
+        }
+        timeout {
+            error_exit "Timed out on U-Boot command: $cmd"
+        }
+        eof {
+            error_exit "Serial connection lost during: $cmd"
+        }
+    }
+
+    return $response
+}
+
+proc uboot_cmd_progress {cmd label {timeout_val 600} {interval 5}} {
+    global serial_id uboot_prompt
+    set ::spawn_id $serial_id
+
+    log_user 0
+    send "$cmd\r"
+
+    set elapsed 0
+    set response ""
+    puts -nonewline "  $label "
+    flush stdout
+
+    while {1} {
+        set ::timeout $interval
+        expect {
+            -re "(.*?)($uboot_prompt)" {
+                set response $expect_out(1,string)
+                break
+            }
+            eof {
+                puts ""
+                log_user 1
+                error_exit "Serial connection lost during: $cmd"
+            }
+            timeout {
+                incr elapsed $interval
+                if {$elapsed >= $timeout_val} {
+                    puts ""
+                    log_user 1
+                    error_exit "Timed out on U-Boot command: $cmd"
+                }
+                puts -nonewline "."
+                flush stdout
+            }
+        }
+    }
+    puts ""
+    log_user 1
+
+    log_write "$cmd\n[string trim $response]"
+
+    return $response
+}
+
+# ---------------------------------------------------------------------------
+# Step 1: Open serial
+# ---------------------------------------------------------------------------
+step "Opening serial $serial_port"
+
+if {[catch {set serial_fd [open $serial_port r+]} err]} {
+    error_exit "Cannot open $serial_port: $err\n           Close any serial session on this port (any user), then rerun."
+}
+fconfigure $serial_fd -mode 115200,n,8,1 \
+    -buffering none \
+    -translation binary \
+    -blocking 0
+
+spawn -open $serial_fd
+set serial_id $spawn_id
+
+# ---------------------------------------------------------------------------
+# Step 2: XSDB
+# ---------------------------------------------------------------------------
+step "Connecting"
+
+catch { log_file }
+
+spawn bash -c "export COLUMNS=120 LINES=40 TERM=xterm; stty cols 120 rows 40 2>/dev/null; source \"$settings_sh\" && xsdb"
+set xsdb_id $spawn_id
+
+set timeout 30
+expect {
+    "xsdb%" {
+        info_msg "XSDB started."
+    }
+    timeout {
+        error_exit "Timed out waiting for XSDB. Check the Vivado install."
+    }
+    eof {
+        error_exit "XSDB exited. Check the Vivado install."
+    }
+}
+
+xsdb_cmd "connect" 60
+info_msg "Connected to hw_server."
+xsdb_cmd "set port $xsdb_port"
+xsdb_cmd "target -set -filter {name =~ \"$target_filter\"}"
+info_msg "Target selected (*xc2ve3858*)."
+
+xsdb_cmd "mwr 0xf1260200 0x0100"
+set mrd_resp [xsdb_cmd "mrd 0xf1260200"]
+if {![regexp {00000100} $mrd_resp]} {
+    error_exit "Could not set JTAG boot mode.\n           Power-cycle the board, wait for serial activity, then rerun."
+}
+
+info_msg "Resetting board"
+xsdb_cmd "dev reset" 60
+xsdb_cmd "after 2000" 15
+xsdb_cmd "target -set -filter {name =~ \"$target_filter\"}"
+
+set st [xsdb_cmd "device status -hex jtag_status" 60]
+foreach {boot_mode sbi} [parse_jtag_status_fields $st] { break }
+if {$boot_mode ne "0" || $sbi ne "1"} {
+    if {$boot_mode eq "" || $sbi eq ""} {
+        error_exit "Could not enter JTAG boot (unexpected jtag_status).\n           Power-cycle the board, wait for serial activity, then rerun."
+    }
+    error_exit "Could not enter JTAG boot (BOOT MODE=$boot_mode, SBI JTAG=$sbi).\n           Power-cycle the board, wait for serial activity, then rerun."
+}
+
+info_msg "Programming BOOT.bin"
+xsdb_cmd "dev p $boot_images/$boot_bin" $timeout_boot
+
+# ---------------------------------------------------------------------------
+# Step 3: U-Boot
+# ---------------------------------------------------------------------------
+step "Waiting for U-Boot"
+
+log_file -a $log_path
+
+set spawn_id $serial_id
+info_msg "Waiting for U-Boot (timeout ${timeout_boot}s)"
+
+set timeout $timeout_boot
+expect {
+    -re $uboot_prompt {
+        info_msg "U-Boot prompt."
+    }
+    -re {Missing (RNG|TPM)|Cannot persist EFI|EFI variables} {
+        set got_prompt 0
+        for {set attempt 0} {$attempt < 50} {incr attempt} {
+            send " "
+            set timeout 1
+            expect {
+                -re $uboot_prompt {
+                    set got_prompt 1
+                    break
+                }
+                "Hit any key to stop autoboot" {
+                    send " "
+                    send " "
+                    send " "
+                }
+                eof {
+                    error_exit "Serial connection lost waiting for U-Boot."
+                }
+                timeout {}
+            }
+        }
+
+        if {!$got_prompt} {
+            error_exit "Could not stop U-Boot autoboot."
+        }
+        info_msg "U-Boot prompt."
+    }
+    "Hit any key to stop autoboot" {
+        send " "
+        send " "
+        send " "
+        after 200
+        send " "
+        send " "
+        expect {
+            -re $uboot_prompt {
+                info_msg "U-Boot prompt."
+            }
+            eof {
+                error_exit "Serial connection lost waiting for U-Boot."
+            }
+            timeout {
+                error_exit "Could not stop U-Boot autoboot."
+            }
+        }
+    }
+    timeout {
+        error_exit "Timed out waiting for U-Boot on $serial_port.\n           Close other serial sessions and confirm USB serial, then rerun."
+    }
+    eof {
+        error_exit "Serial connection lost waiting for U-Boot."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Step 4: Download OSPI image
+# ---------------------------------------------------------------------------
+step "Downloading OSPI image"
+
+catch { log_file }
+
+set dow_timeout_scaled [expr {int(($file_bytes / 500000.0) + 120)}]
+if {$dow_timeout_scaled < $timeout_dow} { set dow_timeout_scaled $timeout_dow }
+info_msg "Downloading $ospi_image to DDR (this can take a few minutes)"
+puts ""
+flush stdout
+
+log_user 1
+set spawn_id $xsdb_id
+send "dow -data $boot_images/$ospi_image 0x20000000\r"
+
+set timeout $dow_timeout_scaled
+expect {
+    -re {Successfully downloaded} {
+        set timeout 15
+        expect {
+            -re {xsdb%} {}
+            timeout {
+                error_exit "Timed out waiting for XSDB prompt after OSPI download."
+            }
+            eof {
+                error_exit "XSDB ended after OSPI download."
+            }
+        }
+    }
+    -re {error:?\s+(.+)} {
+        error_exit "OSPI image download failed: $expect_out(1,string)"
+    }
+    timeout {
+        error_exit "OSPI image download timed out after ${dow_timeout_scaled}s."
+    }
+    eof {
+        error_exit "XSDB ended during OSPI image download."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Step 5: NOR program
+# ---------------------------------------------------------------------------
+step "Programming OSPI"
+
+log_file -a $log_path
+
+info_msg "Probing flash"
+set probe_resp [uboot_cmd "sf probe 0 0 0" $timeout_sf]
+if {![regexp -nocase {SF: Detected} $probe_resp]} {
+    error_exit "SPI flash not detected."
+}
+
+info_msg "Erasing flash ([flash_max_mb] MB)"
+set erase_resp [uboot_cmd_progress "sf erase 0x0 [flash_max_hex]" "erasing" $timeout_flash]
+if {![regexp -nocase {Erased:?\s*OK} $erase_resp]} {
+    error_exit "SPI flash erase failed."
+}
+
+info_msg "Writing flash ($flash_size_mb MB)"
+set write_resp [uboot_cmd_progress "sf write 0x20000000 0x0 $flash_size_hex" "writing" $timeout_flash]
+if {![regexp -nocase {Written:?\s*OK} $write_resp]} {
+    error_exit "SPI flash write failed."
+}
+
+# ---------------------------------------------------------------------------
+# Done
+# ---------------------------------------------------------------------------
+step "OSPI programming complete"
+
+catch { log_file }
+set spawn_id $xsdb_id
+send "exit\r"
+catch { expect -timeout 5 eof }
+catch { wait -i $xsdb_id }
+set xsdb_id -1
+log_write "--- XSDB: exit"
+
+catch { close -i $serial_id }
+catch { wait -i $serial_id }
+set serial_id -1
+set serial_fd ""
+
+catch { log_file }
+catch { exec sed -i -e {s/\r//g} -e {s/\x1b\[[0-9;]*[a-zA-Z]//g} -e {s/\x08//g} $log_path }
+
+set handoff [file join [pwd] vek385-flash.handoff]
+set hfd [open $handoff w]
+puts $hfd "vivado_dir=$vivado_dir"
+puts $hfd "boot_images=$boot_images"
+puts $hfd "serial_port=$serial_port"
+close $hfd
+
+puts ""
+puts "  $ospi_image: Written: OK ($flash_size_mb MB)"
+puts "  Log: $log_path"
+puts ""
+set recovery_exp [file join [file dirname [file normalize [info script]]] vek385-boot-recovery.exp]
+puts "  Do not power cycle."
+puts "  Next:"
+puts "    $recovery_exp \\"
+puts "      --vivado-dir $vivado_dir \\"
+if {$xsdb_port ne "3121"} {
+    puts "      --serial-port $serial_port \\"
+    puts "      --xsdb-port $xsdb_port"
+} else {
+    puts "      --serial-port $serial_port"
+}
+puts ""
+
+exit 0

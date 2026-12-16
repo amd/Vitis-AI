@@ -8,7 +8,7 @@ Automates UG1787 (Board Setup) for VEK385 Rev-A/Rev-B.
 # expect (required)
 sudo apt install expect
 
-# Vivado 2026.1+ (required -- provides XSDB)
+# Vivado 2026.1 (required -- provides XSDB)
 # Must already be installed. Note the install path.
 
 # fuser (usually pre-installed, part of psmisc)

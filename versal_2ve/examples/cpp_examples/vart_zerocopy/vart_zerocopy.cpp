@@ -54,16 +54,18 @@
 
 #include <vart/vart_runner_factory.hpp>
 
+#include "common/app_utils.hpp"
+
 namespace {
 
-// Compile-time: xclbin location, which FPGA device slot, HLS vs SW preprocess,
-// and DDR bank IDs for preprocess input/output VideoFrame allocations (must match platform memory map).
+// Compile-time: xclbin location, which FPGA device slot, and HLS vs SW preprocess.
+// Preprocess VideoFrame banks come from image_processing.cfg, not from this file.
 namespace pipeline_cfg {
 constexpr const char* kXclbinPath = "/run/media/mmcblk0p1/x_plus_ml.xclbin";  // Preprocess xclbin path on this board
 constexpr int kDeviceIndex = 1;  // FPGA device index for allocations; confirm with `xbutil examine` / `xrt-smi`
 constexpr bool kPreprocessHls = true;
-constexpr uint8_t kPreprocessInputMemBank = 2;   // Memory bank to which input port of preprocess is attached to
-constexpr uint8_t kPreprocessOutputMemBank = 2;  // Memory bank to which output port of kernel is attached to
+// Same directory as the xclbin. setup_overlay.sh copies overlay/image_processing.cfg here.
+constexpr const char* kImageProcessingCfgPath = kBoardImageProcessingCfgPath;
 constexpr int kBatchSize = 1;                    // Must match compiled model batch
 }  // namespace pipeline_cfg
 
@@ -579,6 +581,10 @@ VartZerocopyPipeline::~VartZerocopyPipeline() {
 
 // Sequencing matters: runner defines tensor geometry/quant; preprocess/postprocess are created from that metadata.
 void VartZerocopyPipeline::init_pipeline_(const std::string& model_path) {
+  const ImageProcessingMemBanks mem_banks =
+      load_image_processing_mem_banks(pipeline_cfg::kImageProcessingCfgPath);
+  preprocess_in_mem_bank_ = mem_banks.in_mem_bank;
+  preprocess_out_mem_bank_ = mem_banks.out_mem_bank;
   // Order: runner first (IFM/OFM dtypes, shapes, batch from compiled model), then postprocess config string in code,
   // then preprocess + postprocess objects, then link postprocess tensor layout to runner metadata.
   std::cout << "\n"
@@ -609,9 +615,11 @@ void VartZerocopyPipeline::init_pipeline_(const std::string& model_path) {
   std::cout << "  " << std::left << std::setw(26) << "postprocess config"
             << "inline (built-in string)" << '\n';
   std::cout << "  " << std::left << std::setw(26) << "batch size" << pipeline_cfg::kBatchSize << '\n';
+  std::cout << "  " << std::left << std::setw(26) << "image_processing.cfg" << pipeline_cfg::kImageProcessingCfgPath
+            << '\n';
   std::cout << "  " << std::left << std::setw(26) << "mem banks (pre in / out)"
-            << static_cast<int>(pipeline_cfg::kPreprocessInputMemBank) << " / "
-            << static_cast<int>(pipeline_cfg::kPreprocessOutputMemBank) << '\n';
+            << static_cast<int>(preprocess_in_mem_bank_) << " / " << static_cast<int>(preprocess_out_mem_bank_)
+            << '\n';
 
   std::cout << "--------------------------------------------------------------------------------\n";
   std::cout
@@ -663,6 +671,14 @@ bool VartZerocopyPipeline::setup_npu_runner_(const std::string& model_path) {
                  "NHW, NHWC, NCHW, HCWNC4.\n";
     runner_.reset();
     return false;
+  }
+  /* This sample loads one image. N is the batch stored in the tensor, not the
+   * device batch checked above. */
+  const uint32_t tensor_batch_size = get_batch_from_memory_layout(ifm_meta_);
+  if (tensor_batch_size > 1u) {
+    runner_.reset();
+    throw std::runtime_error("Input tensor \"" + ifm_meta_.name + "\" has N=" + std::to_string(tensor_batch_size) +
+                             ". N > 1 is not supported. This sample feeds one image.");
   }
 
   std::cout << "\n  --- Model (VAIML runner) ---\n";
@@ -866,13 +882,13 @@ bool VartZerocopyPipeline::allocate_buffers() {
   return true;
 }
 
-// Allocates XRT VideoFrame for decoded BGR on pipeline_cfg::kPreprocessInputMemBank (HLS/SW preprocess consumes this).
+// Allocates XRT VideoFrame for decoded BGR on preprocess_in_mem_bank_ (HLS/SW preprocess consumes this).
 bool VartZerocopyPipeline::create_preprocess_input_frame_() {
   // Packed BGR host buffer (input_packed_) is copied into this XRT VideoFrame (IFM lives in separate output frames).
   vart::VideoInfo in_vinfo{};
   preprocess_->get_input_vinfo(static_cast<int32_t>(image_height_), static_cast<int32_t>(image_width_),
                                vart::VideoFormat::BGR, in_vinfo);
-  constexpr uint8_t kPreprocessInputMemBank = static_cast<uint8_t>(pipeline_cfg::kPreprocessInputMemBank);
+  const uint8_t kPreprocessInputMemBank = preprocess_in_mem_bank_;
   const size_t in_frame_bytes = bytes_for_video_format(in_vinfo.fmt, in_vinfo.width, in_vinfo.height);
   if (in_frame_bytes == 0u) {
     std::cerr << "create_preprocess_input_frame_: unsupported preprocess input format "
@@ -938,7 +954,7 @@ bool VartZerocopyPipeline::create_infer_output_tensors_() {
     }
     std::shared_ptr<vart::Memory> ofm_mem;
     try {
-      ofm_mem = std::make_shared<vart::Memory>(vart::MemoryImplType::XRT, ofm_fd, ofm_npu_meta.size_in_bytes,
+      ofm_mem = std::make_shared<vart::Memory>(vart::MemoryImplType::XRT, ofm_fd, ofm_npu_meta.allocation_size_in_bytes,
                                                preprocess_device_);
     } catch (const std::exception& e) {
       std::cerr << "create_infer_output_tensors_: vart::Memory(XRT, fd, ...) failed at batch " << b << ": " << e.what()
@@ -1197,7 +1213,7 @@ bool VartZerocopyPipeline::create_preprocess_outputs_and_bind_infer_inputs_() {
               << " IFM layout.\n";
     return false;
   }
-  constexpr uint8_t kPreprocessOutputMemBank = static_cast<uint8_t>(pipeline_cfg::kPreprocessOutputMemBank);
+  const uint8_t kPreprocessOutputMemBank = preprocess_out_mem_bank_;
   std::cout << "[preprocess] IFM out  " << video_format_name(out_vinfo.fmt) << " " << out_vinfo.width << "x"
             << out_vinfo.height << " " << out_frame_bytes << " B  bank " << static_cast<int>(kPreprocessOutputMemBank)
             << '\n';

@@ -800,13 +800,14 @@ bool AppFileReader::create_output_pool(vart::VideoInfo& in_vinfo) {
     uint32_t pipeline_queue_depth =
         config_.preprocess_queue_depth + config_.inference_queue_depth + config_.postprocess_queue_depth;
 
-    uint32_t pool_depth = (pipeline_queue_depth + 2) * config_.model_batch_size * config_.num_input_tensors;
+    size_t pool_depth = static_cast<size_t>(pipeline_queue_depth + 2) *
+                        config_.model_batch_size * config_.num_input_tensors;
     try {
       output_pool_ = std::make_unique<VideoFramePool>(pool_depth, DEFAULT_FILE_READER_POOL_TYPE, buf_size,
                                                       config_.mem_bank, in_vinfo, device_ptr,
                                                       VIDEO_FRAME_TIMEOUT_DURATION(config_.num_model_instances));
       APP_LOG(AppLogLevel::DEBUG, config_.log_level,
-              "[%s] pool created: %ux%u, format=%d, depth=%u (pipeline_depth=%u), buf_size=%zu", inst_name_.c_str(),
+              "[%s] pool created: %ux%u, format=%d, depth=%zu (pipeline_depth=%u), buf_size=%zu", inst_name_.c_str(),
               dectected_input_width_, dectected_input_height_, static_cast<int>(fmt), pool_depth, pipeline_queue_depth,
               buf_size);
     } catch (const std::exception& e) {
@@ -859,7 +860,7 @@ bool AppFileReader::extract_input_resolution() {
       return false;
     }
     input_fmt_ = APP_VIDEO_INPUT_FORMAT_BGR;
-    in_frame_size = config_.bin_input_width * config_.bin_input_height * 3;
+    in_frame_size = static_cast<size_t>(config_.bin_input_width) * config_.bin_input_height * 3;
     dectected_input_width_ = config_.bin_input_width;
     dectected_input_height_ = config_.bin_input_height;
     APP_LOG(AppLogLevel::DEBUG, config_.log_level, "[%s] BGR resolution: %ux%u", inst_name_.c_str(),

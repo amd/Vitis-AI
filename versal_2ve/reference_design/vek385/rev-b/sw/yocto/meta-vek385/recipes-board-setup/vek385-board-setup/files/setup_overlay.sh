@@ -1,4 +1,9 @@
 #!/bin/bash
+#
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
 
 # Copy overlay files from FAT32 boot partition (Windows flash path).
 # When the SD card is prepared from Windows, overlay files are placed on

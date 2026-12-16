@@ -32,24 +32,6 @@ set +x
 
 CUR_DIR=$(pwd)
 
-# Load build configuration switches (MIPI, NPU_FW) from rev-b/build.cfg
-# (authoritative) / env (fallback) up front -- this is the single sourcing
-# of build.cfg for the whole script, done here so the NPU_FW check below can
-# bail out immediately, before the NFS/YOCTO_TMP_DIR check, before 'cd', and
-# before repopull_default-edf.sh does a real repo fetch further down.
-BUILD_CFG="$CUR_DIR/build.cfg"
-MIPI=${MIPI:-0}
-NPU_FW=${NPU_FW:-0}
-if [ -f "$BUILD_CFG" ]; then
-  source "$BUILD_CFG"
-fi
-
-# NPU_FW is not supported for this release.
-if [ "$NPU_FW" -eq 1 ]; then
-  echo "ERROR: NPU_FW=1 is not supported for this release. Exiting."
-  return 1 2>/dev/null || exit 1
-fi
-
 SDT_OUTPUT="$CUR_DIR/hw/sdt_outdir"
 VEK385_LAYER="meta-vek385"
 MACHINE_YAML="$CUR_DIR/sw/yocto/sources/meta-amd-adaptive-socs/meta-amd-adaptive-socs-bsp/conf/machineyaml/versal-2ve-2vm-vek385-revb-multidomain.yaml"
@@ -96,7 +78,7 @@ fi
 
 cd $CUR_DIR/sw/yocto/
 
-source $CUR_DIR/repopull_default-edf.sh
+source $CUR_DIR/../../common/sw/yocto/repopull_default-edf.sh
 if [ $? -ne 0 ]; then
   echo repopull_default-edf.sh failed;
   return 1
@@ -108,16 +90,20 @@ if [ -d "sources" ]; then
 fi
 
 if [[ "$src_fs_type" == "nfs" || ! -z "${YOCTO_TMP_DIR}" ]]; then
-  # Patch local.conf to change the TMPDIR right after Yocto initialization.
   sed -i "s|^#TMPDIR = \"\${TOPDIR}/tmp\"|TMPDIR = \"${YOCTO_TMP_DIR}\"|" \
   $CUR_DIR/sw/yocto/build/conf/local.conf
 fi
 
-# Forward MIPI/NPU_FW (already loaded from build.cfg/env above) into
-# local.conf as bitbake variables, so device-tree.bbappend's
-# bb.utils.contains() calls can select the right custom*.dtsi fragment.
+# Load and VALIDATE the build configuration switches (MIPI, NPU_FW, DDR_LAYOUT) via the shared resolver -- the same single source of truth and
+# validation the hw/vitis flows use -- then forward them into local.conf as
+# bitbake variables, so device-tree.bbappend and xdna-driver.inc can select the
+# right fragment/revision. The resolver aborts here on an unsupported
+# combination, so DDR_LAYOUT is always set and valid before local.conf is
+# written (xdna-driver.inc never silently falls back to the x1x4 revision).
+source "$CUR_DIR/scripts/build_cfg_env.sh" || return 1
 echo "MIPI = \"$MIPI\"" >> "$CUR_DIR/sw/yocto/build/conf/local.conf"
 echo "NPU_FW = \"$NPU_FW\"" >> "$CUR_DIR/sw/yocto/build/conf/local.conf"
+echo "DDR_LAYOUT = \"$DDR_LAYOUT\"" >> "$CUR_DIR/sw/yocto/build/conf/local.conf"
 
 # Add vek385 layer for custom BSP configurations
 if [ ! -d $CUR_DIR/sw/yocto/sources/$VEK385_LAYER ]; then
@@ -194,7 +180,10 @@ fi
 # Generate versal-2ve-2vm-vek385-revb-multidomain machine-conf using sdt output from hw build
 gen-machineconf parse-sdt \
 	--hw-description $SDT_OUTPUT \
-	--template $MACHINE_YAML
+	--template $MACHINE_YAML || {
+  echo "ERROR: gen-machineconf parse-sdt failed"
+  return 1
+}
 
 # Fix incomplete aliases{} in the lopper-generated intermediate device tree
 # (CONFIG_DTFILE) BEFORE Yocto/bitbake ever reads it. This patches the
@@ -222,5 +211,9 @@ fi
 
 # Run Yocto script to generate linux-kernel Image and rootfs
 cd $CUR_DIR/sw/yocto
-source create_yocto.sh
+if ! source create_yocto.sh; then
+  echo "failed to build Linux kernel image and rootfs (create_yocto.sh)"
+  cd $CUR_DIR
+  return 1
+fi
 cd $CUR_DIR

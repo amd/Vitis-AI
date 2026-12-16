@@ -36,16 +36,16 @@ Note the `memory_layout` (for example `NHWC`, `NCHW`, `HCWNC4`) and `dtype` (for
 
 ## Step 2 — Map the tensor metadata to a `colour-format`
 
-The `image_processing` PL kernel describes its output in **video-format terms** (`RGB`, `RGBP`, `RGBX`, `Y_UV8_420`, ...). The NPU describes its inputs in **tensor-layout terms** (`NHWC`, `NCHW`, `HCWNC4`, ...). These two naming systems do not map one-to-one, so `colour-format` is the bridge: it encodes both the colour space and the destination tensor layout / data type.
+The `image_processing` PL kernel describes its output in **video-format terms** (`RGB`, `RGBP`, `RGBX`, `Y_UV8_420`, ...). The NPU describes its inputs in **tensor-layout terms** (`NHWC`, `NCHW`, `HCWNC4`, ...). These two naming systems do not map one-to-one, so `colour-format` is the bridge: it encodes both the color space and the destination tensor layout / data type.
 
 Use the `(memory_layout, dtype)` pair from Step 1 to pick a value from the lookup tables in [preprocessing_config.md](preprocessing_config.md#selecting-colour-format). That section contains:
 
 - A **Quick mapping** table for the common INT8 / FP32 layouts.
-- An **Accepted values** table that lists every `colour-format` recognised by each preprocess-driving application along with the layout / dtype it represents.
+- An **Accepted values** table that lists every `colour-format` recognized by each preprocess-driving application along with the layout / dtype it represents.
 
 For a deeper understanding of the NPU-supported tensor formats and how they are organized in memory, refer to the [Vitis AI tensor formats user guide](https://vitisai.docs.amd.com/).
 
-This guide describes the NPU input tensor format through the video colour formats produced by the Image Processing IP, because those formats map directly to the NPU's expected input layout. If the Image Processing IP is not part of your pipeline, refer to the tensor-format documentation linked above and construct the input buffers to match the NPU tensor's memory layout and data type.
+This guide describes the NPU input tensor format through the video color formats produced by the Image Processing IP, because those formats map directly to the NPU's expected input layout. If the Image Processing IP is not part of your pipeline, refer to the tensor-format documentation linked above and construct the input buffers to match the NPU tensor's memory layout and data type.
 
 ---
 
@@ -63,9 +63,7 @@ Set the chosen value as `preprocess-config.colour-format` in the model's JSON co
   "scale-b": 0.017429,
   "colour-format": "RGBX",
   "maintain-aspect-ratio": true,
-  "resizing-type": "PANSCAN",
-  "in-mem-bank": 2,
-  "out-mem-bank": 2
+  "resizing-type": "PANSCAN"
 }
 ```
 
@@ -77,7 +75,7 @@ ERROR: colour-format mismatch for instance 0: user specified "RGB" but tensor me
 
 This catches misconfigurations early instead of letting them silently produce incorrect pre-processed buffers.
 
-> **Tip:** In `x_plus_ml_vart`, `colour-format` is **optional**. If you omit it, the application derives the `VideoFormat` automatically from the inference tensor's layout and data type assuming an `RGB` colour space. Specify the field explicitly only when you need a non-default colour space (for example `BGR`) or when you want the start-up validation to flag a mismatch.
+> **Tip:** In `x_plus_ml_vart`, `colour-format` is **optional**. If you omit it, the application derives the `VideoFormat` automatically from the inference tensor's layout and data type assuming an `RGB` color space. Specify the field explicitly only when you need a non-default color space (for example `BGR`) or when you want the start-up validation to flag a mismatch.
 
 ---
 

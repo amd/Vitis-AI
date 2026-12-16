@@ -198,10 +198,13 @@ struct InferenceResult {
   int frame_index;                  // Sequential frame number
   int64_t iteration_number;         // Iteration number this frame belongs to
   std::vector<vart::InferResScaleInfo> scale_info;  // per batch_idx
+  /* Number of input frames consumed to produce this result. Used for pipeline
+   * completion accounting, since a model's input and output batch sizes can differ. */
+  uint32_t src_frames_consumed;
 
-  InferenceResult() : frame_index(0), iteration_number(0) {}
+  InferenceResult() : frame_index(0), iteration_number(0), src_frames_consumed(0) {}
 
-  InferenceResult(TensorList output, int idx) : frame_index(idx), iteration_number(0) {
+  InferenceResult(TensorList output, int idx) : frame_index(idx), iteration_number(0), src_frames_consumed(1) {
     inference_output.push_back(std::move(output));
     scale_info.resize(1);
   }
@@ -215,12 +218,12 @@ struct ProcessingComplete {
   int64_t iteration_number;  ///< Iteration number
   int frame_index;           ///< Frame index
   uint32_t instance_id;      ///< Instance that completed processing
-  uint32_t batch_size;       ///< Actual batch size processed (for partial batch support)
+  uint32_t src_frames_consumed;  ///< Input frames consumed; used for pipeline completion accounting
 
-  ProcessingComplete() : iteration_number(0), frame_index(0), instance_id(0), batch_size(0) {}
+  ProcessingComplete() : iteration_number(0), frame_index(0), instance_id(0), src_frames_consumed(0) {}
 
-  ProcessingComplete(int64_t iter, int idx, uint32_t inst, uint32_t batch)
-      : iteration_number(iter), frame_index(idx), instance_id(inst), batch_size(batch) {}
+  ProcessingComplete(int64_t iter, int idx, uint32_t inst, uint32_t frames)
+      : iteration_number(iter), frame_index(idx), instance_id(inst), src_frames_consumed(frames) {}
 };
 
 /* Unified state management for threads */

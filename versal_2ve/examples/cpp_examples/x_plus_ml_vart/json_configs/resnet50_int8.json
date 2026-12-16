@@ -1,5 +1,7 @@
 {
   "preprocess-config": {
+    "kernel-name": "image_processing:{image_processing_1}",
+    "kernel-config": "/run/media/mmcblk0p1/image_processing.cfg",
     "mean-r": 123.675,
     "mean-g": 116.28,
     "mean-b": 103.53,
@@ -8,8 +10,6 @@
     "scale-b": 0.017429,
     "colour-format" : "RGBX",
     "resizing-type" : "PANSCAN",
-    "in-mem-bank" : 2,
-    "out-mem-bank" : 2,
     "quant-scale-factor" : 32.0
   },
   "inference-config": {

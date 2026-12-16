@@ -431,7 +431,7 @@ int main(int argc, char* argv[]) {
       }
     }
 
-    // ---- Per-model average inference latency (ms) ----
+    // Time of one execute for each model: that model's measured time divided by --runs.
     std::vector<double> avg_ms(models.size(), 0.0);
     for (size_t i = 0; i < models.size(); ++i) {
       double total_ms = total_ns[i] / 1.0e6;
@@ -447,7 +447,7 @@ int main(int argc, char* argv[]) {
       for (size_t i = 0; i < models.size(); ++i) {
         batch_sizes[i] = models[i]->get_batch_size();
       }
-      utils::print_performance_summary(opt, iterations, avg_ms, batch_sizes);
+      utils::print_performance_summary(opt, iterations, avg_ms, batch_sizes, models);
     }
 
   } catch (const std::exception& e) {

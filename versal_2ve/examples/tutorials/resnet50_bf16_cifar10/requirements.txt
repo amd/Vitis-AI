@@ -1,4 +1,8 @@
-torch==2.5.1
-torchvision==0.20.1
-numpy==1.26.4
+# Minimum versions only. The Vitis AI Docker already provides these packages;
+# exact pins (==) would make pip replace them (for example downgrading
+# NumPy 2.x to 1.26.4), which breaks the Docker's own packages built against
+# NumPy 2 (ml_dtypes, onnx, flexmlrt, ...).
+torch>=2.5.1
+torchvision>=0.20.1
+numpy>=1.26.4
 pillow

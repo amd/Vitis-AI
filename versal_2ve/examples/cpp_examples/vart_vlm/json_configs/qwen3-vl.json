@@ -1,0 +1,78 @@
+{
+  "model-type": "qwen3-vl",
+  "preprocess-config": {
+    "image-mean": [
+      0.5,
+      0.5,
+      0.5
+    ],
+    "image-std": [
+      0.5,
+      0.5,
+      0.5
+    ]
+  },
+  "vision-encoder-config": {
+    "model-file": "<path to VisionEncoder .rai>",
+    "in-tensor-names": {
+      "pixel-values": "pixel_values"
+    },
+    "out-tensor-names": {
+      "image-features": "image_features",
+      "deepstack-features-0": "deepstack_0",
+      "deepstack-features-1": "deepstack_1",
+      "deepstack-features-2": "deepstack_2"
+    },
+    "runner-options": {
+      "ai-analyzer-profiling": false,
+      "input-tensor-type": "HW",
+      "output-tensor-type": "HW"
+    }
+  },
+  "token-embedder-config": {
+    "model-file": "<path to TokenEmbedder .rai>",
+    "in-tensor-names": {
+      "input-ids": "input_ids"
+    },
+    "out-tensor-names": {
+      "inputs-embeds": "inputs_embeds"
+    },
+    "runner-options": {
+      "ai-analyzer-profiling": false,
+      "input-tensor-type": "CPU",
+      "output-tensor-type": "CPU"
+    }
+  },
+  "llm-config": {
+    "model-file": "<path to LLM decoder .rai>",
+    "max-new-tokens": 1024,
+    "in-tensor-names": {
+      "inputs-embeds": "inputs_embeds",
+      "attention-mask": "attention_mask",
+      "position-ids": "position_ids",
+      "deepstack-embeds-0": "deepstack_overlay_0",
+      "deepstack-embeds-1": "deepstack_overlay_1",
+      "deepstack-embeds-2": "deepstack_overlay_2"
+    },
+    "out-tensor-names": {
+      "logits-name": "logits"
+    },
+    "runner-options": {
+      "ai-analyzer-profiling": false,
+      "input-tensor-type": "HW",
+      "output-tensor-type": "HW"
+    }
+  },
+  "tokenizer-config": {
+    "tokenizer-path": "<path to tokenizer directory containing tokenizer.json and tokenizer_config.json>",
+    "prompt-format": "chatml",
+    "system-prompt": ""
+  },
+  "sampler-config": {
+    "sampler": "top-p=0.8",
+    "seed": 0,
+    "temperature": 0.7,
+    "rep-penalty": 1.0,
+    "no-repeat-ngram": 0
+  }
+}

@@ -1,5 +1,9 @@
 #!/bin/bash
 #
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
 # vek385-flash-sdcard.sh -- Flash rootfs and copy overlays to SD card
 #
 # This script automates UG1787 (SD Card Setup):

@@ -16,7 +16,7 @@ Note: Example model names, JSON files, and commands are for reference only. Modi
 
 `x_plus_ml_ort` is a C++ application that demonstrates a complete, hardware-accelerated inference pipeline on the Versal AI Edge Series Gen 2. It combines three AMD acceleration layers into a single end-to-end flow:
 
-1. **PL Preprocessing** — an input image or video frame is decoded and pre-processed (resize, normalise, colour-space conversion) by the `image_processing` HLS kernel running on the PL fabric, producing a tensor ready for the NPU.
+1. **PL Preprocessing** — an input image or video frame is decoded and pre-processed (resize, normalize, color-space conversion) by the `image_processing` HLS kernel running on the PL fabric, producing a tensor ready for the NPU.
 2. **NPU Inference** — the preprocessed tensor is passed to ONNX Runtime with the Vitis AI Execution Provider, which dispatches inference to the NPU. Classification (e.g. ResNet50), object detection (e.g. YOLOX-M), and segmentation models are supported.
 3. **Postprocessing and Overlay** — raw NPU output is postprocessed by VART-X (SOFTMAX, NMS, or segmentation decode), then converted to structured overlay metadata by `vart::MetaConvert`. The `vart::Overlay` module draws the results (labels, bounding boxes, or segmentation masks) onto the output frame using OpenCV.
 
@@ -180,28 +180,28 @@ With temporal sharing active, both models appear as two HW Contexts under a sing
 
 ```
 ---------------------------
-[0000:00:00.0] : AMD Versal Prime Gen2
+[0000:00:00.0] : Telluride
 ---------------------------
 AIE Partitions
-  Total NPU Memory Usage: N/A
+  Total Memory Usage: N/A
   Partition Index   : 0
     Columns: [0, 1, 2, 3]
     HW Contexts:
-      |PID                 |Ctx ID     |Submissions |Migrations  |Frame Evts |Err  |Priority |
-      |Process Name        |Status     |Completions |Suspensions |Layer Evts |     |GOPS     |
-      |NPU Memory Usage    |Instr BO   |            |            |           |     |FPS      |
-      |                    |           |            |            |           |     |Latency  |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1196                |1          |98          |0           |0          |0    |Normal   |
-      |N/A                 |Idle       |97          |0           |0          |     |1        |
-      |66 MB               |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1196                |2          |120         |0           |0          |0    |Normal   |
-      |N/A                 |Idle       |119         |0           |0          |     |1        |
-      |66 MB               |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
+      |PID                 |Ctx ID     |Submissions |Migrations  |Err  |Priority |
+      |Process Name        |Status     |Completions |Suspensions |     |GOPS     |
+      |Memory Usage        |Instr BO   |            |            |     |FPS      |
+      |                    |           |            |            |     |Latency  |
+      |====================|===========|============|============|=====|=========|
+      |1196                |1          |98          |0           |0    |Normal   |
+      |N/A                 |Idle       |97          |0           |     |1        |
+      |66 MB               |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
+      |1196                |2          |120         |0           |0    |Normal   |
+      |N/A                 |Idle       |119         |0           |     |1        |
+      |66 MB               |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
 ```
 
 Two contexts (`Ctx ID 1` and `Ctx ID 2`) sharing the same `Partition Index 0` on `Columns: [0, 1, 2, 3]` confirms temporal sharing is active. If the command is run after inference completes, the partition is released and `No hardware contexts running on device` is shown instead.

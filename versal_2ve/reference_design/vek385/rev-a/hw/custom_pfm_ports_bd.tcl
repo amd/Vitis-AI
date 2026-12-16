@@ -111,6 +111,7 @@
   set_property platform.design_intent.datacenter "false" [current_project]
   set_property platform.uses_pr  "false" [current_project]
   set_property platform.extensible true [current_project]
-  
+  set_property platform.emu.dr_bd_inst_path {vitis_design_wrapper_sim_wrapper/vitis_design_wrapper_i/vitis_design_i} [current_project]
+
   save_bd_design
   validate_bd_design

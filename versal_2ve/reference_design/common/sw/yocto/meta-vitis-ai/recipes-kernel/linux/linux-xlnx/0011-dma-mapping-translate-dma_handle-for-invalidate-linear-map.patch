@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nitin Kamboj <nkamboj@amd.com>
+Date: Thu, 26 Nov 2026 21:15:34 +0530
+Subject: [PATCH] dma-mapping: translate dma_handle to phys_addr for
+ DMA_ATTR_INVALIDATE_LINEAR_MAP
+
+__dma_invalidate_linear_map() and __dma_restore_linear_map() expect a
+CPU physical address (phys_addr_t) and pass it to phys_to_virt(),
+PHYS_PFN(), and pfn_to_page(). However, dma_alloc_attrs() and
+dma_free_attrs() passed *dma_handle / dma_handle directly without
+translating from device DMA address space.
+
+On platforms with a non-zero dma-ranges offset (such as VEK385 Rev-B,
+where VCU2 bus address 0xC0_0000_0000 maps to CPU physical
+0x500_0000_0000), this invalidates unrelated PFNs while leaving the
+actual codec DMA buffers mapped cacheably in the kernel linear map,
+leading to 64-byte cache-line corruption on non-coherent devices.
+
+Convert dma_handle with dma_to_phys() at both call sites.
+
+Upstream-Status: Submitted [git-dev@amd.com, CR-1289677]
+Fixes: aac533dfd5a1 ("dma-mapping: add DMA_ATTR_INVALIDATE_LINEAR_MAP for invisible cache platforms")
+CR-1289677
+Co-developed-by: Rohit Consul <rohit.consul@amd.com>
+Signed-off-by: Rohit Consul <rohit.consul@amd.com>
+Signed-off-by: Nitin Kamboj <nkamboj@amd.com>
+---
+ kernel/dma/mapping.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/dma/mapping.c b/kernel/dma/mapping.c
+index 8fa8330..4076bf1 100644
+--- a/kernel/dma/mapping.c
++++ b/kernel/dma/mapping.c
+@@ -761,7 +761,7 @@ void *dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *dma_handle,
+ 	/* Invalidate linear map alias for non-coherent devices if requested */
+ 	if (cpu_addr && (attrs & DMA_ATTR_INVALIDATE_LINEAR_MAP) &&
+ 	    !dev_is_dma_coherent(dev) &&
+-	    __dma_invalidate_linear_map(dev, *dma_handle, size)) {
++	    __dma_invalidate_linear_map(dev, dma_to_phys(dev, *dma_handle), size)) {
+ 		dma_free_attrs(dev, size, cpu_addr, *dma_handle, attrs & ~DMA_ATTR_INVALIDATE_LINEAR_MAP);
+ 		return NULL;
+ 	}
+@@ -797,7 +797,7 @@ void dma_free_attrs(struct device *dev, size_t size, void *cpu_addr,
+ 	/* Restore linear map alias before freeing if it was invalidated */
+ 	if ((attrs & DMA_ATTR_INVALIDATE_LINEAR_MAP) &&
+ 	    !dev_is_dma_coherent(dev) && dma_alloc_direct(dev, ops))
+-		__dma_restore_linear_map(dev, dma_handle, size);
++		__dma_restore_linear_map(dev, dma_to_phys(dev, dma_handle), size);
+ 
+ 	debug_dma_free_coherent(dev, size, cpu_addr, dma_handle);
+ 	if (dma_alloc_direct(dev, ops))
+-- 
+2.43.0
+

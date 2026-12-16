@@ -7,7 +7,7 @@ All operations are native Windows -- no WSL2, no usbipd, no third-party tools.
 
 **Software:**
 - Windows 11 (PowerShell 5.1+ is built-in)
-- Vivado Lab 2026.1+ (provides Python for .xz decompression)
+- Vivado Lab 2026.1 (provides Python for .xz decompression)
 - Run PowerShell as **Administrator** (required for raw disk access)
 
 No bmaptool, no WSL2, no additional software required.

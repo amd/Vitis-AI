@@ -43,8 +43,9 @@
  * - FIXME:   Display logs related to known features yet to be implemented
  * - INFO:    Display informational messages.
  * - DEBUG:   Display debug messages for troubleshooting.
+ * - TIME:    Display timing lines only. Every other level is off.
  */
-enum class AppLogLevel { NONE = 0, ERROR, WARNING, RESULT, FIXME, INFO, DEBUG };
+enum class AppLogLevel { NONE = 0, ERROR, WARNING, RESULT, FIXME, INFO, DEBUG, TIME };
 
 // Global mutex for thread-safe logging (inline ensures a single instance across TUs)
 inline std::mutex g_log_mutex;
@@ -57,7 +58,8 @@ inline std::mutex g_log_mutex;
  * Formats and displays log messages based on the specified log level, including
  * context information such as file and line number. The message is printed if
  * the current configured log level (`set_level`) is greater than or equal to
- * the level of the message.
+ * the level of the message. AppLogLevel::TIME is the exception: it prints
+ * only TIME lines, and TIME lines are not printed at any other set level.
  *
  * Supported log levels:
  * - AppLogLevel::ERROR
@@ -66,6 +68,7 @@ inline std::mutex g_log_mutex;
  * - AppLogLevel::FIXME
  * - AppLogLevel::INFO
  * - AppLogLevel::DEBUG
+ * - AppLogLevel::TIME
  *
  * @param level      The severity level of the log message (AppLogLevel enum).
  * @param set_level  The current log level for the application; messages below
@@ -80,37 +83,49 @@ inline std::mutex g_log_mutex;
  * APP_LOG(AppLogLevel::INFO, current_level, "Initialization completed with
  * status %d", status);
  */
-#define APP_LOG(level, set_level, ...)                 \
-  do {                                                 \
-    const char* tag = nullptr;                         \
-    switch (level) {                                   \
-      case AppLogLevel::ERROR:                         \
-        tag = "ERROR";                                 \
-        break;                                         \
-      case AppLogLevel::WARNING:                       \
-        tag = "WARNING";                               \
-        break;                                         \
-      case AppLogLevel::RESULT:                        \
-        tag = "RESULT";                                \
-        break;                                         \
-      case AppLogLevel::FIXME:                         \
-        tag = "FIXME";                                 \
-        break;                                         \
-      case AppLogLevel::INFO:                          \
-        tag = "INFO";                                  \
-        break;                                         \
-      case AppLogLevel::DEBUG:                         \
-        tag = "DEBUG";                                 \
-        break;                                         \
-      default:                                         \
-        tag = "UNKNOWN";                               \
-        break;                                         \
-    }                                                  \
-    if (set_level >= level) {                          \
-      std::lock_guard<std::mutex> lock(g_log_mutex);   \
-      printf("[%s] %s:%d  ", tag, __FILE__, __LINE__); \
-      printf(__VA_ARGS__);                             \
-      printf("\n");                                    \
-      fflush(stdout);                                  \
-    }                                                  \
+#define APP_LOG(level, set_level, ...)                                                          \
+  do {                                                                                          \
+    const AppLogLevel _app_level = (level);                                                     \
+    const AppLogLevel _app_set = (set_level);                                                   \
+    const bool _app_time = (_app_set == AppLogLevel::TIME);                                    \
+    const bool _app_show = _app_time ? (_app_level == AppLogLevel::TIME) : (_app_set >= _app_level); \
+    if (_app_show) {                                                                            \
+      const char* tag = "UNKNOWN";                                                              \
+      switch (_app_level) {                                                                     \
+        case AppLogLevel::ERROR:                                                                \
+          tag = "ERROR";                                                                        \
+          break;                                                                                \
+        case AppLogLevel::WARNING:                                                              \
+          tag = "WARNING";                                                                      \
+          break;                                                                                \
+        case AppLogLevel::RESULT:                                                               \
+          tag = "RESULT";                                                                       \
+          break;                                                                                \
+        case AppLogLevel::FIXME:                                                                \
+          tag = "FIXME";                                                                        \
+          break;                                                                                \
+        case AppLogLevel::INFO:                                                                 \
+          tag = "INFO";                                                                         \
+          break;                                                                                \
+        case AppLogLevel::DEBUG:                                                                \
+          tag = "DEBUG";                                                                        \
+          break;                                                                                \
+        case AppLogLevel::TIME:                                                                 \
+          tag = "TIME";                                                                         \
+          break;                                                                                \
+        default:                                                                                \
+          break;                                                                                \
+      }                                                                                         \
+      std::lock_guard<std::mutex> lock(g_log_mutex);                                            \
+      if (_app_level == AppLogLevel::TIME) {                                                    \
+        printf("[TIME] ");                                                                      \
+      } else {                                                                                  \
+        printf("[%s] %s:%d  ", tag, __FILE__, __LINE__);                                        \
+      }                                                                                         \
+      printf(__VA_ARGS__);                                                                      \
+      printf("\n");                                                                             \
+      if (fflush(stdout) == EOF) {                                                              \
+        perror("fflush");                                                                       \
+      }                                                                                         \
+    }                                                                                           \
   } while (0)

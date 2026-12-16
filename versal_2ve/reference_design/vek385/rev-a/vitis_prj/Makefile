@@ -57,9 +57,11 @@ IMAGE_PROCESSING_FLAGS := --kernel image_processing -I${VITIS_KERNELS_CONFIG_PAT
              -I${VITIS_KERNELS_PATH}/image_processing/src/hls
 
 # Overlay install dir
-OVLY_INSTALL_DIR = $(ABS_PATH)/../artifact/amd/boot_images
+OVLY_INSTALL_DIR = $(ABS_PATH)/../artifacts/amd/boot_images
 ############################ Building steps ###################################
-.PHONY: all xos link package _package
+LIBADF := $(ABS_PATH)/link/aie/training-libadf.a
+
+.PHONY: all xos aie link package _package
 all: xos link package
 
 xos: $(XOS) $(CFGS)
@@ -75,15 +77,20 @@ $(IMAGE_PROCESSING_CFG): ${VITIS_KERNELS_CONFIG_PATH}/image_processing/image_pro
 	
 
 #- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+# GMIO training graph: 36-column AIE graph under link/aie.
+aie: $(LIBADF)
+
+$(LIBADF): link/aie/graph.cpp link/aie/graph.h link/aie/scan.h link/aie/loop.cpp
+	$(MAKE) -C link/aie
+
 #Link Image preprocessing PL kernel and AIE graph with Platform
 link: $(LINK_OUTPUT)
 
-$(LINK_OUTPUT):
+$(LINK_OUTPUT): $(LIBADF) $(IMAGE_PROCESSING_XO)
 	@echo "INFO:- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
-	cd $(ABS_PATH); gmio_train -s --part xc2ve3858-ssva2112-2MP-e-S -o training-libadf.a
 	cd $(ABS_PATH)/link; v++ $(XCXX_COMMON_OPTS) --platform $(PLATFORM) \
 	--config $(ABS_PATH)/link/system.cfg \
-    -l $(ABS_PATH)/training-libadf.a $(IMAGE_PROCESSING_XO) -o ${PROJECT_NAME}_link.xsa; cd $(ABS_PATH)
+    -l $(LIBADF) $(IMAGE_PROCESSING_XO) -o ${PROJECT_NAME}_link.xsa; cd $(ABS_PATH)
 
 # Invole _package target and install overloay/ to OVLY_INSTALL_DIR
 package: _package
@@ -115,3 +122,4 @@ clean:
 	$(RM) -r link/_x link/*.log link/.Xil link/.ipcache link/.crashReporter link/example_design_link.xsa link/*.summary $(ABS_PATH)/package/package_out
 	$(RM) -r 2 package/_x package/*.log package/.Xil package/.ipcache package/.crashReporter package/hw_outputs package/*.summary package/*.xclbin
 	$(RM) -r tmp training-libadf.a link/example_design_link.xsa.link_summary sdtout_temp package/x_plus_ml.xclbin.package_summary
+	$(MAKE) -C link/aie clean

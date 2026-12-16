@@ -1,0 +1,13 @@
+{
+  "models": [
+    {
+      "id": "AMD-OLMo-1B-SFT-DPO_E2E",
+      "config": "AMD-OLMo-1B-SFT-DPO_E2E.json",
+      "default": true
+    },
+    {
+      "id": "Llama3.2-1B_E2E",
+      "config": "Llama3.2-1B_E2E.json"
+    }
+  ]
+}

@@ -13,12 +13,30 @@
  # See the License for the specific language governing permissions and
  # limitations under the License.
 ###########################################################################
-.DEFAULT_GOAL:= all
+.DEFAULT_GOAL:= default
+
+default: install-pre-commit-hook all
+
+# Source of the pre-commit hook
+HOOK_SRC := ../../githooks/pre-commit.hook
+
+# Destination in the repo
+HOOK_DEST := ../../.git/hooks/pre-commit
+
+# Install the pre-commit hook
+install-pre-commit-hook:
+	@echo "Installing pre-commit hook..."
+	@if [ -f $(HOOK_SRC) ]; then \
+	    cp $(HOOK_SRC) $(HOOK_DEST); \
+	    chmod +x $(HOOK_DEST); \
+	    echo "Pre-commit hook installed successfully."; \
+	fi
+
 
 # All leaf apps with a local Makefile and an `install` target are built and packaged
 # into install/applications.tar.gz (see each subdir and common/install-app.mk where used).
-SUBDIRS := ml_ort ml_vart vart_llm x_plus_ml_ort x_plus_ml_vart spatial_mt_ml_ort vart_multimodel_seq vart_multi_tenancy vart_zerocopy vart_infer_async
-LIBSUBDIRS := common/utility_timer common/utils/llm_sampler common/utils/llm_tokenizer
+SUBDIRS := ml_ort ml_vart vart_llm vart_llm_server vart_vlm x_plus_ml_ort x_plus_ml_vart spatial_mt_ml_ort vart_multimodel_seq vart_multi_tenancy vart_zerocopy vart_infer_async
+LIBSUBDIRS := common/utility_timer common/llm/sampler common/llm/tokenizer
 
 COMMON_UTILS_DIR := common/utils
 

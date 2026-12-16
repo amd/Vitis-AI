@@ -21,7 +21,7 @@ Unless required by applicable law or agreed to in writing, software distributed 
 1. `vart::MetaConvert` — converts raw postprocessor output into structured overlay metadata (bounding boxes, classification labels, segmentation masks)
 2. `vart::Overlay` — renders the structured metadata onto the output frame using OpenCV drawing primitives
 
-The **overlay type** (classification label, detection bounding box, segmentation colour mask) is determined automatically from `postprocess-config.type` and does not need to be specified in `metaconvert-config`.
+The **overlay type** (classification label, detection bounding box, segmentation color mask) is determined automatically from `postprocess-config.type` and does not need to be specified in `metaconvert-config`.
 
 ---
 
@@ -54,7 +54,7 @@ Used when `postprocess-config.type` resolves to a classification or detection po
 | y-offset             | integer | No       | 0       | Vertical offset in pixels applied to label placement on the frame                               |
 | draw-above-bbox-flag | boolean | No       | true    | When `true`, label text is drawn above the bounding box; when `false`, below                    |
 | label-filter         | array   | No       | —       | Allowlist of label strings; only labels in this list are annotated. Omit to annotate all labels |
-| label-color          | array   | No       | —       | Per-pipeline-level label colour definitions (see below)                                         |
+| label-color          | array   | No       | —       | Per-pipeline-level label color definitions (see below)                                         |
 
 ### label-filter (array element)
 
@@ -66,11 +66,11 @@ Each entry is a plain string containing a label name to include in the overlay. 
 
 ### label-color (array element)
 
-Each entry in `label-color` defines the annotation colour for a specific pipeline level. For single-model configs, use `"level": 1`.
+Each entry in `label-color` defines the annotation color for a specific pipeline level. For single-model configs, use `"level": 1`.
 
 | Field | Type    | Required | Description                                       |
 | ----- | ------- | -------- | ------------------------------------------------- |
-| level | integer | Yes      | Pipeline level this colour applies to (1-indexed) |
+| level | integer | Yes      | Pipeline level this color applies to (1-indexed) |
 | red   | integer | Yes      | Red channel value (0–255)                         |
 | green | integer | Yes      | Green channel value (0–255)                       |
 | blue  | integer | Yes      | Blue channel value (0–255)                        |
@@ -115,11 +115,11 @@ Used when `postprocess-config.type` resolves to a segmentation postprocessor (e.
 | Field      | Type    | Required | Default | Description                                                          |
 | ---------- | ------- | -------- | ------- | -------------------------------------------------------------------- |
 | mask-level | integer | No       | 0       | Pipeline level at which the segmentation mask is applied (1-indexed) |
-| classes    | array   | No       | —       | Per-class colour definitions used to render the segmentation mask    |
+| classes    | array   | No       | —       | Per-class color definitions used to render the segmentation mask    |
 
 ### classes (array element)
 
-Each entry maps a class index (by position in the array) to its overlay colour.
+Each entry maps a class index (by position in the array) to its overlay color.
 | Field | Type | Required | Description |
 | ----- | ------- | -------- | --------------------------- |
 | name | string | Yes | Human-readable class name |

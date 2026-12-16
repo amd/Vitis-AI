@@ -1,0 +1,17 @@
+python/numpy: use PyDataType_ELSIZE for NumPy 2.x
+
+NumPy 2.0 made PyArray_Descr opaque; elsize must be read via PyDataType_ELSIZE().
+
+Upstream-Status: Pending [boostorg/python NumPy 2 support; not in boost 1.84]
+
+--- a/libs/python/src/numpy/dtype.cpp	2026-11-26 16:01:34.451868807 +0530
++++ b/libs/python/src/numpy/dtype.cpp	2026-11-26 16:01:34.455868854 +0530
+@@ -98,7 +98,7 @@
+   return python::detail::new_reference(reinterpret_cast<PyObject*>(obj));
+ }
+ 
+-int dtype::get_itemsize() const { return reinterpret_cast<PyArray_Descr*>(ptr())->elsize;}
++int dtype::get_itemsize() const { return PyDataType_ELSIZE(reinterpret_cast<PyArray_Descr*>(ptr()));}
+ 
+ bool equivalent(dtype const & a, dtype const & b) {
+     // On Windows x64, the behaviour described on 

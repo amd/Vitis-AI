@@ -1,0 +1,88 @@
+From: Nitin Kamboj <Nitin.Kamboj@amd.com>
+Subject: [PATCH] al_riscv: exported dma-buf holds a client reference
+
+A DMA_ALLOC_WITH_FD buffer is reachable from client->dma_buffers and from
+the exported dma-buf, whose priv keeps a bare client pointer. When a client
+exits early, close() of the /dev fd runs client_cleanup(), which frees the
+listed buffers and the client, while the dma-buf's final fput is deferred
+(delayed_fput). codec_dmabuf_release() then does list_del() on a freed
+buffer and locks a freed client->dma_lock (oops in client_dma_buf_remove,
+LIST_POISON addresses), and the encoder stays wedged until reset.
+
+Take a client reference for every exported dma-buf and drop it at the end
+of codec_dmabuf_release(). Applies to ale2_riscv and ald3_riscv.
+
+Backport of the client refcount part of vcu2-modules 43c2325
+("chore: update to revision d20260716"), present in 2026.2 and later.
+Drop this patch when SRCREV moves to 43c2325 or later, otherwise the
+reference is taken twice.
+
+CR-1287825
+
+Upstream-Status: Backport [https://github.com/Xilinx/vcu2-modules/commit/43c2325]
+Signed-off-by: Nitin Kamboj <Nitin.Kamboj@amd.com>
+---
+diff --git a/al_riscv/al_dmabuf.c b/al_riscv/al_dmabuf.c
+index d0b6f94..9f100e0 100644
+--- a/al_riscv/al_dmabuf.c
++++ b/al_riscv/al_dmabuf.c
+@@ -198,6 +198,9 @@ static void codec_dmabuf_release(struct dma_buf *dbuf)
+ 	common_dma_free(&dev->common, buffer->size, buffer->cpu_mem,
+ 			buffer->dma_handle);
+ 
++	/* Drop the client reference taken in codec_dmabuf_wrap() */
++	codec_client_put(dinfo->client);
++
+ 	put_device(dinfo->dev);
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+ 	kfree_sensitive(buffer);
+@@ -344,6 +347,13 @@ struct dma_buf *codec_dmabuf_wrap(struct device *dev, size_t size,
+ 		goto free_sgt;
+ 	}
+ 
++	/*
++	 * The dma-buf can outlive the /dev file: its final fput may be
++	 * deferred past client_remove(). Keep the client (and its dma_lock
++	 * and dma_buffers list) alive until codec_dmabuf_release().
++	 */
++	codec_client_get(client);
++
+ 	return dma_buf;
+ 
+ free_sgt:
+diff --git a/al_riscv/al_riscv_drv.c b/al_riscv/al_riscv_drv.c
+index f98cf13..32974f2 100644
+--- a/al_riscv/al_riscv_drv.c
++++ b/al_riscv/al_riscv_drv.c
+@@ -221,6 +221,16 @@ static void client_put(struct codec_client *client)
+ 	kref_put(&client->refcount, client_cleanup);
+ }
+ 
++void codec_client_get(struct codec_client *client)
++{
++	kref_get(&client->refcount);
++}
++
++void codec_client_put(struct codec_client *client)
++{
++	client_put(client);
++}
++
+ static inline void client_notify_fw(struct codec_dev *dev,
+ 				    struct codec_client *client)
+ {
+diff --git a/al_riscv/al_riscv_drv.h b/al_riscv/al_riscv_drv.h
+index 56b6a48..ed70aee 100644
+--- a/al_riscv/al_riscv_drv.h
++++ b/al_riscv/al_riscv_drv.h
+@@ -54,6 +54,10 @@ void client_dma_buf_insert(struct codec_client *ctx, struct al_dma_buf *buf);
+ 
+ void client_dma_buf_remove(struct codec_client *ctx, struct al_dma_buf *buf);
+ 
++void codec_client_get(struct codec_client *client);
++
++void codec_client_put(struct codec_client *client);
++
+ int codec_probe(struct platform_device *pdev);
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+ void codec_remove(struct platform_device *pdev);

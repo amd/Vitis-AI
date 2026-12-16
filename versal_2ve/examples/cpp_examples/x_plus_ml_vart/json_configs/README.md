@@ -55,8 +55,6 @@ Sample per-model config (full pipeline ResNet50 SOFTMAX with overlay):
     "colour-format": "RGBX",
     "maintain-aspect-ratio": true,
     "resizing-type": "PANSCAN",
-    "in-mem-bank": 2,
-    "out-mem-bank": 2,
     "quant-scale-factor": 1.0
   },
   "inference-config": {
@@ -90,6 +88,8 @@ Sample per-model config (full pipeline ResNet50 SOFTMAX with overlay):
 
 See [preprocessing_config.md](../../../docs/preprocessing_config.md) for the full `preprocess-config` schema, `kernel-name` discovery, `colour-format` selection and accepted values, resizing modes, and worked examples.
 
+`x_plus_ml_vart` reads `[mem-bank]` from `/run/media/mmcblk0p1/image_processing.cfg` on the board, or from the path in `kernel-config` when that field is set. `in-mem-bank` and `out-mem-bank` in this JSON are optional and, when set, override the same key in `/run/media/mmcblk0p1/image_processing.cfg`. That file must exist. A bank missing from both stops startup. The input bank is also the file-reader bank. Inference-only mode (`preprocess-en: false`) does not open `/run/media/mmcblk0p1/image_processing.cfg` and does not read these keys. Its input tensor buffers are allocated on memory bank 0, which the application sets by default; this is not taken from the cfg or the JSON.
+
 ## inference-config
 
 | Field            | Type   | Required | Description                                                                                          |
@@ -101,7 +101,7 @@ See [runner_options.md](../../../docs/runner_options.md) for the full `runner-op
 
 ## ifms-config
 
-`ifms-config` declares the input file(s) for the model. The exact behaviour depends on the global `preprocess-en` flag:
+`ifms-config` declares the input file(s) for the model. The exact behavior depends on the global `preprocess-en` flag:
 
 | Mode                                    | Number of entries                       | Accepted file types         | Notes                                                                                                                             |
 | --------------------------------------- | --------------------------------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
@@ -142,7 +142,7 @@ Sample (SOFTMAX classification):
 | Field                 | Type   | Required | Description                                                                                                                          |
 | --------------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `type`                | string | yes      | PostProcess type. Mapped to a `vart::PostProcessType` and forwarded to VART-X. Accepted values listed below.                         |
-| `quant-scale-factors` | array  | no       | Per-output-tensor dequantisation factors. Length must equal the model's number of output tensors; overrides the compiled defaults.   |
+| `quant-scale-factors` | array  | no       | Per-output-tensor dequantization factors. Length must equal the model's number of output tensors; overrides the compiled defaults.   |
 
 All other keys (`topk`, `label-file-path`, `post-process-print`, `nms-threshold`, `conf-threshold`, `model-params`, `grid-shape`, `anchors`, calibration parameters, etc.) are **type-specific** and are passed straight through to `vart::PostProcess`. The exact set required by each `type` is documented in the VART-X release's "Post Processing Function" reference.
 
@@ -162,6 +162,6 @@ For the full `postprocess-config` reference (`type` values, detection and segmen
 
 ## metaconvert-config
 
-`metaconvert-config` enables the overlay stage (PostProcess -> MetaConvert -> Overlay) and is honoured only when `preprocess-en` is `true` **and** the same per-model JSON also has `postprocess-config`. If either is absent, the entire `metaconvert-config` block is silently ignored.
+`metaconvert-config` enables the overlay stage (PostProcess -> MetaConvert -> Overlay) and is honored only when `preprocess-en` is `true` **and** the same per-model JSON also has `postprocess-config`. If either is absent, the entire `metaconvert-config` block is silently ignored.
 
 See [metaconvert_config.md](../../../docs/metaconvert_config.md) for the full `metaconvert-config` schema (classification / detection fields, segmentation fields, and how the overlay type is derived from `postprocess-config.type`).

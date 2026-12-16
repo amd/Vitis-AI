@@ -328,10 +328,14 @@ static bool parse_pipeline_json_config(AppContext* ctx, PipelineContext* pipelin
             pipeline_config.get<bool>("preprocess-config.symmetric-padding", false);
       }
 
-      /* Read the input and output memory bank indices for pre-processing module
-       */
-      pipeline->ppe_mbank_in = pipeline_config.get<uint8_t>("preprocess-config.in-mem-bank");
-      pipeline->ppe_mbank_out = pipeline_config.get<uint8_t>("preprocess-config.out-mem-bank");
+      /* [mem-bank] in image_processing.cfg is the default. A JSON key wins. The file is required. */
+      const ResolvedImageProcessingMemBanks mem_banks = resolve_image_processing_mem_banks(pipeline_config);
+      pipeline->ppe_mbank_in = mem_banks.in_mem_bank;
+      pipeline->ppe_mbank_out = mem_banks.out_mem_bank;
+      APP_LOG(AppLogLevel::INFO, log_level, "image_processing.cfg: %s  mem banks in=%u from %s out=%u from %s",
+              mem_banks.cfg_path.c_str(), pipeline->ppe_mbank_in,
+              mem_banks.in_from_json ? "JSON" : mem_banks.cfg_path.c_str(), pipeline->ppe_mbank_out,
+              mem_banks.out_from_json ? "JSON" : mem_banks.cfg_path.c_str());
     }
 
     /* Extract Inference config */

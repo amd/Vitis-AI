@@ -22,7 +22,7 @@
 ABS_PATH=$PWD
 echo $ABS_PATH
 
-BOOT_IMAGES_PATH=$ABS_PATH/artifact/amd/boot_images/
+BOOT_IMAGES_PATH=$ABS_PATH/artifacts/amd/boot_images/
 
 # inject BOOT.BIN file into partition 1 of the .wic.ufs image
 wic cp --sector-size 4096 $BOOT_IMAGES_PATH/BOOT.bin $BOOT_IMAGES_PATH/rootfs.wic.ufs:1

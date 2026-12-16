@@ -315,7 +315,7 @@ static bool extract_input_resolution(PipelineContext* pipeline,
     input_fmt = APP_VIDEO_INPUT_FORMAT_BGR;
     in_frame_height = input_height;
     in_frame_width = input_width;
-    in_frame_size = input_height * input_width * 3;
+    in_frame_size = static_cast<size_t>(input_height) * input_width * 3;
   } else {
     APP_LOG(AppLogLevel::ERROR, log_level, "Unsupported input file format: %s", fileExtension.c_str());
     return false;

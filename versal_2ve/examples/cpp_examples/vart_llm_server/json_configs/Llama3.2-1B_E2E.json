@@ -1,0 +1,33 @@
+{
+  "inference-config": {
+    "model-file": "<path to LLM model .rai>",
+    "in-tensor-names": {
+      "input-ids": "input_ids",
+      "attention-mask": "attention_mask"
+    },
+    "out-tensor-names": {
+      "logits": "logits"
+    },
+    "runner-options": {
+      "ai-analyzer-profiling": false,
+      "input-tensor-type": "CPU",
+      "output-tensor-type": "HW",
+      "llm-kvcache-shift": {
+        "llm-kv-n-keep": -1,
+        "llm-kv-n-discard": 0
+      }
+    }
+  },
+  "tokenizer-config": {
+    "tokenizer-path": "<path to tokenizer directory containing tokenizer.json and tokenizer_config.json>",
+    "prompt-format": "llama3",
+    "system-prompt": ""
+  },
+  "sampler-config": {
+    "sampler": "greedy",
+    "seed": 0,
+    "temperature": 1.0,
+    "rep-penalty": 1.0,
+    "no-repeat-ngram": 0
+  }
+}

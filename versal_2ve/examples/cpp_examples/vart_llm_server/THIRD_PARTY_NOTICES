@@ -1,0 +1,16 @@
+Third-party software included with vart_llm_server.
+
+llama.cpp
+  License: MIT
+  Copyright (c) 2023-2026 The ggml authors
+  https://github.com/ggml-org/llama.cpp
+  Commit: 0ce8cd11416c8840498e6701bcbe39ad4b858c2b
+  License file: third_party/llama.cpp/LICENSE
+  request_convert.cpp is derived from tools/server/server-chat.cpp.
+  api_parser.cpp and http_adapter.cpp contain smaller portions of the llama.cpp server.
+
+cpp-httplib v0.62.0
+  License: MIT
+  Copyright (c) 2017 yhirose
+  Unmodified copy
+  License file: third_party/cpp-httplib/LICENSE

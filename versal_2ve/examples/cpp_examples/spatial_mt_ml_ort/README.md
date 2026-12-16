@@ -236,36 +236,36 @@ xrt-smi examine --device 0 --report aie-partitions
 
 ```
 ---------------------------
-[0000:00:00.0] : AMD Versal Prime Gen2
+[0000:00:00.0] : Telluride
 ---------------------------
 AIE Partitions
-  Total NPU Memory Usage: N/A
+  Total Memory Usage: N/A
   Partition Index   : 0
     Columns: [0, 1, 2, 3]
     HW Contexts:
-      |PID                 |Ctx ID     |Submissions |Migrations  |Frame Evts |Err  |Priority |
-      |Process Name        |Status     |Completions |Suspensions |Layer Evts |     |GOPS     |
-      |NPU Memory Usage    |Instr BO   |            |            |           |     |FPS      |
-      |                    |           |            |            |           |     |Latency  |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1089                |1          |283         |0           |0          |0    |Normal   |
-      |N/A                 |Active     |283         |0           |0          |     |1        |
-      |54848 KB            |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
+      |PID                 |Ctx ID     |Submissions |Migrations  |Err  |Priority |
+      |Process Name        |Status     |Completions |Suspensions |     |GOPS     |
+      |Memory Usage        |Instr BO   |            |            |     |FPS      |
+      |                    |           |            |            |     |Latency  |
+      |====================|===========|============|============|=====|=========|
+      |1089                |1          |283         |0           |0    |Normal   |
+      |N/A                 |Active     |283         |0           |     |1        |
+      |54848 KB            |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
   Partition Index   : 1
     Columns: [4, 5, 6, 7]
     HW Contexts:
-      |PID                 |Ctx ID     |Submissions |Migrations  |Frame Evts |Err  |Priority |
-      |Process Name        |Status     |Completions |Suspensions |Layer Evts |     |GOPS     |
-      |NPU Memory Usage    |Instr BO   |            |            |           |     |FPS      |
-      |                    |           |            |            |           |     |Latency  |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1089                |2          |283         |0           |0          |0    |Normal   |
-      |N/A                 |Active     |283         |0           |0          |     |1        |
-      |54848 KB            |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
+      |PID                 |Ctx ID     |Submissions |Migrations  |Err  |Priority |
+      |Process Name        |Status     |Completions |Suspensions |     |GOPS     |
+      |Memory Usage        |Instr BO   |            |            |     |FPS      |
+      |                    |           |            |            |     |Latency  |
+      |====================|===========|============|============|=====|=========|
+      |1089                |2          |283         |0           |0    |Normal   |
+      |N/A                 |Active     |283         |0           |     |1        |
+      |54848 KB            |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
 ```
 
    The output confirms two active models under the same PID (1089) — Model 0 on

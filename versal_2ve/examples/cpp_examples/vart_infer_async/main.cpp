@@ -463,7 +463,7 @@ bool wait_and_handle_completed_job(VartInferAsync& infer,
  * @param write_ofm_files     When true, OFMs are written once via @c write_outputs_for_frame for the last completed
  * frame only.
  * @param num_iteration       Passed through for OFM naming only (@c write_outputs_for_frame).
- * @param N_frames            Total frames to process this pass (logical invocation count).
+ * @param N_frames            Upper bound on submissions (IFM rows * num_iteration); the pass submits @p num_iteration jobs.
  * @param N_output_frames       Passed to @c write_outputs_for_frame when writing the last async frame (@c 0 = full
  * batch).
  *
@@ -542,11 +542,10 @@ void run_async_infer_pass(VartInferAsync& infer,
   }
 }
 
-/** N_frames synchronous `Runner::execute` calls over the same pools as the async path (`vart_batching_app`). */
+/** num_iteration synchronous `Runner::execute` calls (same count async submits), each runs dp_size frames. */
 void run_sync_infer_pass(VartInferAsync& infer,
                          std::vector<std::vector<std::vector<vart::NpuTensor>>>& input_tensors,
                          std::vector<std::vector<std::vector<vart::NpuTensor>>>& output_tensors,
-                         std::size_t N_frames,
                          bool write_ofm_files,
                          std::uint32_t num_iteration,
                          std::size_t N_output_frames) {
@@ -556,7 +555,8 @@ void run_sync_infer_pass(VartInferAsync& infer,
   }
   std::cout << "---- Sync infer (binary IFM) pass ----\n";
 
-  for (std::size_t frame_index = 0; frame_index < N_frames; ++frame_index) {
+  // One Runner::execute per iteration; inputs come from the pre-filled slot, so frame_index only picks the slot.
+  for (std::size_t frame_index = 0; frame_index < num_iteration; ++frame_index) {
     const std::uint32_t slot = static_cast<std::uint32_t>(frame_index % VartInferAsync::kNumConcurrentJobs);
     vart::StatusCode ret = vart::StatusCode::FAILURE;
     try {
@@ -573,19 +573,33 @@ void run_sync_infer_pass(VartInferAsync& infer,
   }
 }
 
-/** Append one standardized inference-time / throughput entry for an infer pass. */
+/**
+ * Add one benchmark row for a timed infer pass.
+ *
+ * Inference time = measured pass time / @p n_executes (--num-iteration for both passes).
+ * Sync pass: blocking calls, so this is the latency of one execute call.
+ * Async pass: kNumConcurrentJobs calls overlap, so this is amortized time per call
+ * (inverse throughput), not the latency of a single execute.
+ * @p tensor_n is the batch stored in the first input tensor (caller passes 1 if unreadable).
+ *
+ * FPS = execute calls * dp_size (@p batch_size) * tensor N * 1000 / total time in milliseconds.
+ */
 void append_perf_rows(std::vector<PerfEntry>& entries,
                       const char* label,
                       std::chrono::high_resolution_clock::time_point t0,
                       std::chrono::high_resolution_clock::time_point t1,
-                      std::size_t n_frames,
-                      std::size_t batch_size) {
+                      std::size_t n_executes,
+                      std::size_t batch_size,
+                      std::uint32_t tensor_n) {
   const auto dur_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
   const double total_ms = static_cast<double>(dur_ns) / 1.0e6;
-  const std::size_t num_batches = (batch_size > 0) ? ((n_frames + batch_size - 1) / batch_size) : n_frames;
-  const double ms_per_batch = (num_batches > 0) ? (total_ms / static_cast<double>(num_batches)) : 0.0;
-  const double fps = (total_ms > 0.0) ? (static_cast<double>(n_frames) * 1000.0 / total_ms) : 0.0;
-  entries.push_back({std::string(label), fmt_ms_per_inference(ms_per_batch, batch_size), fmt_fps(fps)});
+  const double n_executes_d = static_cast<double>(n_executes);
+  const double ms_per_execute = (n_executes > 0) ? (total_ms / n_executes_d) : 0.0;
+  /* FPS = execute_calls * dp_size * tensor_N * 1000 / total_ms */
+  const double fps = (total_ms > 0.0) ? (n_executes_d * static_cast<double>(batch_size) *
+                                         static_cast<double>(tensor_n) * 1000.0 / total_ms)
+                                      : 0.0;
+  entries.push_back({std::string(label), fmt_ms_per_inference(ms_per_execute, batch_size), fmt_fps(fps)});
 }
 
 /**
@@ -744,6 +758,17 @@ int main(int argc, char* argv[]) {
     // recycle that slot, and submit the next frame.
     std::optional<std::chrono::high_resolution_clock::time_point> t_async_0;
     std::optional<std::chrono::high_resolution_clock::time_point> t_async_1;
+    std::uint32_t tensor_n = 1U;
+    if (!infer.input_tensors_info().empty()) {
+      try {
+        const std::uint32_t n = get_batch_from_memory_layout(infer.input_tensors_info()[0]);
+        if (n > 0U) {
+          tensor_n = n;
+        }
+      } catch (const std::exception&) {
+        tensor_n = 1U;
+      }
+    }
     std::vector<PerfEntry> perf_rows;
     if (benchmark) {
       t_async_0 = std::chrono::high_resolution_clock::now();
@@ -755,23 +780,26 @@ int main(int argc, char* argv[]) {
                          N_frames, N_output_frames);
     if (benchmark) {
       t_async_1 = std::chrono::high_resolution_clock::now();
-      append_perf_rows(perf_rows, "Async infer pass", *t_async_0, *t_async_1, N_frames, infer.input_batch_size());
+      append_perf_rows(perf_rows, "Async infer pass", *t_async_0, *t_async_1, num_iteration,
+                       infer.input_batch_size(), tensor_n);
     }
 
     // ---------------------------------------------------------------------------
-    // Sync inference: Sequential execution of all frames one at a time.
+    // Sync inference: num_iteration blocking executes (same count as async).
     // ---------------------------------------------------------------------------
     if (benchmark) {
       const auto t_sync_0 = std::chrono::high_resolution_clock::now();
-      // run_sync_infer_pass: execute one frame at a time, waiting for each to complete before starting the next.
-      run_sync_infer_pass(infer, input_tensors, output_tensors, N_frames, write_ofm_files, num_iteration,
-                          N_output_frames);
+      // run_sync_infer_pass: one Runner::execute per iteration (num_iteration times).
+      run_sync_infer_pass(infer, input_tensors, output_tensors, write_ofm_files, num_iteration, N_output_frames);
       const auto t_sync_1 = std::chrono::high_resolution_clock::now();
-      append_perf_rows(perf_rows, "Sync infer pass", t_sync_0, t_sync_1, N_frames, infer.input_batch_size());
+      append_perf_rows(perf_rows, "Sync infer pass", t_sync_0, t_sync_1, num_iteration, infer.input_batch_size(),
+                       tensor_n);
     }
 
     if (benchmark && !perf_rows.empty()) {
       print_perf_table("Pass", perf_rows);
+      std::cout << "Note: Async = amortized ms per execute (overlapped jobs, inverse throughput); "
+                   "Sync = latency of one execute.\n";
     }
 
     if (!benchmark) {

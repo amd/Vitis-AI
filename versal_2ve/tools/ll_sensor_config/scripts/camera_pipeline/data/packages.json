@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "release": {
+    "board": "VEK385",
+    "max_camera_support": 6,
+    "cameras_connected": "1 to 6",
+    "reference_design": "versal_2ve/reference_design/vek385/rev-b",
+    "build_config": {
+      "MIPI": 1,
+      "NPU_FW": 0,
+      "FMC_CARD": "96716A"
+    },
+    "environment": {
+      "tool_version": "2026.1",
+      "vivado_part": "xc2ve3858-ssva2112-2MP-e-S",
+      "min_disk_gib": 100,
+      "min_ram_gib": 32,
+      "required_ar_patches": [],
+      "isp_firmware": {
+        "tag": "2026.1_release",
+        "commit": "fe47eb22a5c8f2ed9a4a64f26cd2b86f969deb47"
+      }
+    },
+    "fixed_metadata": {
+      "fmc_id": "96716A",
+      "deserializer": "MAX96716A",
+      "phy": "D-PHY",
+      "ports": [
+        "MIPI1",
+        "MIPI3",
+        "MIPI5"
+      ],
+      "sensor_ids": {
+        "MIPI1": [
+          0,
+          1
+        ],
+        "MIPI3": [
+          4,
+          5
+        ],
+        "MIPI5": [
+          8,
+          9
+        ]
+      },
+      "i2c": {
+        "MIPI1": {
+          "rpu": 6,
+          "bus": "FMC_IIC_2",
+          "frequency_hz": 1000000
+        },
+        "MIPI3": {
+          "rpu": 7,
+          "bus": "FMC_IIC_3",
+          "frequency_hz": 1000000
+        },
+        "MIPI5": {
+          "rpu": 8,
+          "bus": "FMC_IIC_5",
+          "frequency_hz": 1000000
+        }
+      },
+      "xdc": "vek385_fmc_96716a_6cam.xdc"
+    },
+    "output_globs": {
+      "example_design": [
+        "hw/build/**/*.xpr",
+        "hw/**/*.xpr"
+      ],
+      "xsa": [
+        "hw/build/**/*.xsa",
+        "hw/example_design_pfm_*.xsa"
+      ],
+      "boot_bin": [
+        "artifacts/amd/boot_images/BOOT.bin",
+        "artifacts/amd/boot_images/Image",
+        "artifacts/amd/boot_images/edf-ospi-versal-2ve-2vm-vek385-revb-multidomain.bin"
+      ],
+      "rootfs": [
+        "artifacts/amd/boot_images/rootfs.wic.xz",
+        "artifacts/amd/boot_images/rootfs.wic.bmap",
+        "artifacts/amd/boot_images/rootfs.wic.ufs.xz",
+        "artifacts/amd/boot_images/rootfs.wic.ufs.bmap"
+      ],
+      "overlay": [
+        "artifacts/amd/boot_images/overlay/x_plus_ml.*",
+        "artifacts/amd/boot_images/overlay/image_processing.cfg"
+      ],
+      "test_package": [
+        "artifacts/amd/project_files/gstreamer-test*",
+        "artifacts/amd/project_files/**/*gstreamer*"
+      ]
+    }
+  },
+  "packages": {
+    "M1-C01": {
+      "package": 1,
+      "design": "96716a-ox03f10",
+      "board_sensor": [
+        "ox03f10"
+      ],
+      "fmc_id": "96716A",
+      "sensor_id": [
+        "OX03F10"
+      ],
+      "source_overlay": "release/camera_packages/M1-C01",
+      "required": [
+        "overlay",
+        "platform",
+        "sensor_drivers/ox03f10",
+        "tests/gstreamer"
+      ]
+    },
+    "M1-C03": {
+      "package": 2,
+      "design": "96716a-imx728",
+      "board_sensor": [
+        "imx728"
+      ],
+      "fmc_id": "96716A",
+      "sensor_id": [
+        "IMX728"
+      ],
+      "source_overlay": "release/camera_packages/M1-C03",
+      "required": [
+        "overlay",
+        "platform",
+        "sensor_drivers/imx728",
+        "tests/gstreamer"
+      ]
+    },
+    "M1-M02": {
+      "package": 3,
+      "design": "96716a-ox03f10-imx728",
+      "board_sensor": [
+        "ox03f10",
+        "imx728"
+      ],
+      "fmc_id": "96716A",
+      "sensor_id": [
+        "OX03F10",
+        "IMX728"
+      ],
+      "source_overlay": "release/camera_packages/M1-M02",
+      "required": [
+        "overlay",
+        "platform",
+        "sensor_drivers/ox03f10",
+        "sensor_drivers/imx728",
+        "tests/gstreamer"
+      ]
+    }
+  }
+}

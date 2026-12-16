@@ -67,6 +67,7 @@
 /* To dump application input frames and inference input frames in bgr */
 #define DUMP_INPUTS
 
+/* TODO membank should come for infer */
 #define DEFAULT_FRAME_MEMBANK 2
 #define DEFAULT_DEVICE_INDEX 1
 /* HLS HW accelerated image pre-processing IP */

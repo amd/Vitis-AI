@@ -171,4 +171,15 @@ echo "pixel-per-clock: $PPC" >> image_processing.cfg
 echo "scale-mode: $SCALER_MODE" >> image_processing.cfg
 echo "filter-taps: $NUM_FILTER_TAPS" >> image_processing.cfg
 
+# Optional. Present only when the config header defines both banks.
+# Image-processing apps read this section; the IP itself ignores it.
+IN_MEM_BANK=$(grep "#define IMGPROC_IN_MEM_BANK\>" "$IMAGE_PROCESSING_CONFIG" | awk '{print $3}')
+OUT_MEM_BANK=$(grep "#define IMGPROC_OUT_MEM_BANK\>" "$IMAGE_PROCESSING_CONFIG" | awk '{print $3}')
+if [ -n "$IN_MEM_BANK" ] && [ -n "$OUT_MEM_BANK" ]; then
+    echo "" >> image_processing.cfg
+    echo "[mem-bank]" >> image_processing.cfg
+    echo "in-mem-bank: $IN_MEM_BANK" >> image_processing.cfg
+    echo "out-mem-bank: $OUT_MEM_BANK" >> image_processing.cfg
+fi
+
 echo Done!

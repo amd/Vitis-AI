@@ -16,7 +16,7 @@ Unless required by applicable law or agreed to in writing, software distributed 
 
 `preprocess-config` configures the input pre-processing stage applied to raw image and video frames before inference. The framework is modular and works with the `x_plus_ml_ort`, `x_plus_ml_vart`, and `spatial_mt_ml_ort` applications, independent of the model.
 
-Pre-processing runs on the `image_processing` HLS kernel on the PL fabric (driven through `vart::PreProcess`) and performs colour-space conversion, optional aspect-preserving resize, per-channel mean / scale normalization, and packing into the layout expected by the model's hardware input tensor.
+Pre-processing runs on the `image_processing` HLS kernel on the PL fabric (driven through `vart::PreProcess`) and performs color-space conversion, optional aspect-preserving resize, per-channel mean / scale normalization, and packing into the layout expected by the model's hardware input tensor.
 
 The pipeline is configured by a fixed schema of common fields, plus an output `colour-format` selector that ties the pre-processed buffer to the model's tensor layout and data type.
 
@@ -28,16 +28,19 @@ Every `preprocess-config` accepts the following fields.
 
 | Field                              | Type    | Required | Default                                  | Description                                                                                                                              |
 | ---------------------------------- | ------- | -------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `kernel-name`                      | string  | No       | `image_processing:{image_processing_1}`  | Hardware `image_processing` IP instance bound to this stage (see [Selecting `kernel-name`](#selecting-kernel-name))                      |
+| `kernel-name`                      | string  | Together with `kernel-config`\* | `image_processing:{image_processing_1}` | Hardware `image_processing` IP instance bound to this stage (see [Selecting `kernel-name` and `kernel-config`](#selecting-kernel-name-and-kernel-config)) |
+| `kernel-config`                    | string  | Together with `kernel-name`\*   | `/run/media/mmcblk0p1/image_processing.cfg` on edge | Path (absolute or relative) to the `image_processing.cfg` describing the IP instance named by `kernel-name` (see [Selecting `kernel-name` and `kernel-config`](#selecting-kernel-name-and-kernel-config)) |
 | `mean-r` / `mean-g` / `mean-b`     | float   | Yes      | —                                        | Per-channel mean used for normalization (`y = (x - mean) * scale`)                                                                       |
 | `scale-r` / `scale-g` / `scale-b`  | float   | Yes      | —                                        | Per-channel scale used for normalization                                                                                                 |
-| `colour-format`                    | string  | No\*     | Auto-derived                             | Pre-processor output format (see [Selecting `colour-format`](#selecting-colour-format)). \*In `x_plus_ml_vart` this field is optional; when omitted the format is derived from the inference tensor's layout and data type assuming RGB colour space. Other apps require this field. |
+| `colour-format`                    | string  | No\*     | Auto-derived                             | Pre-processor output format (see [Selecting `colour-format`](#selecting-colour-format)). \*In `x_plus_ml_vart` this field is optional; when omitted the format is derived from the inference tensor's layout and data type assuming RGB color space. Other apps require this field. |
 | `resizing-type`                    | string  | No       | `DEFAULT`                                | Image resizing strategy: `DEFAULT` (direct stretch), `LETTERBOX` (aspect-ratio preserving with centered symmetric padding), `PANSCAN` (center-crop then resize). See [Resizing Modes](#resizing-modes). |
 | `maintain-aspect-ratio`            | boolean | No       | `false`                                  | When `resizing-type` is `DEFAULT`, controls whether to preserve aspect ratio. Ignored for `LETTERBOX` and `PANSCAN`. |
 | `symmetric-padding`                | boolean | No       | `false`                                  | When `resizing-type` is `DEFAULT` and `maintain-aspect-ratio` is `true`, controls whether padding is split equally on both sides. Ignored for `LETTERBOX` and `PANSCAN`. |
-| `in-mem-bank`                      | integer | Yes      | —                                        | Input memory bank index accessible by the `image_processing` PL kernel; the kernel reads the raw input frame from this bank             |
-| `out-mem-bank`                     | integer | Yes      | —                                        | Output memory bank index accessible by the `image_processing` PL kernel; the kernel writes the pre-processed output to this bank        |
+| `in-mem-bank`                      | integer | No       | `[mem-bank]` in `image_processing.cfg`   | Optional override of the input memory-bank index. When set, it wins over `in-mem-bank` in the cfg. |
+| `out-mem-bank`                     | integer | No       | `[mem-bank]` in `image_processing.cfg`   | Optional override of the output memory-bank index. When set, it wins over `out-mem-bank` in the cfg. |
 | `quant-scale-factor`               | float   | No       | from model                               | Overrides the input-tensor quantization factor compiled into the model                                                                   |
+
+\* Provide both `kernel-name` and `kernel-config`, or neither — giving only one is an error. The cfg file named by `kernel-config` must exist. `x_plus_ml_vart`, `x_plus_ml_ort`, and `spatial_mt_ml_ort` take each preprocess bank from `[mem-bank]` in that file unless the same key is set in this JSON, in which case the JSON value wins. A bank missing from both stops startup. `vart_zerocopy` has no JSON override and requires both cfg keys.
 
 To determine the memory-bank connections exposed by a given XCLBIN, run on the target:
 
@@ -47,9 +50,13 @@ xclbinutil --info --input <xclbin>
 
 ---
 
-## Selecting `kernel-name`
+## Selecting `kernel-name` and `kernel-config`
 
-The pre-processing pipeline binds to a specific instance of the `image_processing` PL kernel inside the loaded XCLBIN. When `kernel-name` is omitted, the runtime defaults to `image_processing:{image_processing_1}`.
+The pre-processing pipeline binds to a specific instance of the `image_processing` PL kernel inside the loaded XCLBIN, and reads that instance's own `image_processing.cfg`. `kernel-name` and `kernel-config` must be given together or not at all — giving only one is an error, because the default for the missing key could describe a different kernel than the one selected. The cfg is not checked against the kernel: pairing an IP with the cfg of another IP is accepted, so make sure each `kernel-config` describes its `kernel-name`.
+
+When neither key is given, the runtime defaults to `image_processing:{image_processing_1}` with the default `image_processing.cfg` path (`/run/media/mmcblk0p1/image_processing.cfg` on edge).
+
+Each `PreProcess` instance reads its own cfg, so every instance is configured independently. Two instances can use the **same** config (e.g. two identical IPs), or **different** configs when the IPs differ in capabilities (pixels per clock, filter taps, supported formats, resolution limits).
 
 To list the kernel instances available in the currently loaded XCLBIN, run on the target:
 
@@ -58,21 +65,46 @@ xrt-smi program --device 1 --user /run/media/mmcblk0p1/x_plus_ml.xclbin    #prog
 xrt-smi examine --device 1 --report dynamic-regions                        #list the dynamic regions, which include the `image_processing` kernel instances
 ```
 
-Each kernel instance reported by the second command can be referenced as `image_processing:{<instance_name>}` in `preprocess-config.kernel-name`.
+Each kernel instance reported by the second command can be referenced as `image_processing:{<instance_name>}` in `kernel-name`.
 
----
+### Examples
 
-## Runtime override for `image_processing.cfg`
+Two IPs sharing one config:
 
-A runtime override for the `image_processing.cfg` location. When the environment variable `IMAGE_PROCESSING_CFG_PATH` is set, the HW image-processing library loads the configuration from that path; when it is unset, behavior is unchanged and the existing default path is used.
-
-Example:
-
-```bash
-export IMAGE_PROCESSING_CFG_PATH=/home/amd-edf/image_processing.cfg
+```json
+"preprocess-config": {
+  "kernel-name": "image_processing:{image_processing_1}",
+  "kernel-config": "/run/media/mmcblk0p1/image_processing.cfg"
+}
+```
+```json
+"preprocess-config": {
+  "kernel-name": "image_processing:{image_processing_2}",
+  "kernel-config": "/run/media/mmcblk0p1/image_processing.cfg"
+}
 ```
 
-> **Note:** If the design contains multiple `image_processing` IP instances, a single `image_processing.cfg` is used for all of them today — every instance loads and applies the same configuration file.
+Two IPs with different configs:
+
+```json
+"preprocess-config": {
+  "kernel-name": "image_processing:{image_processing_1}",
+  "kernel-config": "/run/media/mmcblk0p1/image_processing_1.cfg"
+}
+```
+```json
+"preprocess-config": {
+  "kernel-name": "image_processing:{image_processing_2}",
+  "kernel-config": "/run/media/mmcblk0p1/image_processing_2.cfg"
+}
+```
+
+### Errors
+
+- Only one of `kernel-name` and `kernel-config` given: the `PreProcess` constructor fails with an error naming which one was given.
+- A value that is not a string: the constructor fails.
+- `kernel-config` not a non-empty string, or a cfg file that cannot be opened: the constructor fails; the log names the key or the path.
+- A `kernel-name` missing from the XCLBIN: fails when the kernel is created.
 
 ---
 
@@ -106,7 +138,7 @@ The shortlist below is the common subset accepted by all three applications. For
 
 ### Accepted values
 
-Each application parses its own list of `colour-format` strings. The table below is the union of what the three preprocess-driving applications recognise; the per-app columns mark which strings each app accepts. A value not accepted by the chosen app is rejected with `Unknown preprocessing Video Format`.
+Each application parses its own list of `colour-format` strings. The table below is the union of what the three preprocess-driving applications recognize; the per-app columns mark which strings each app accepts. A value not accepted by the chosen app is rejected with `Unknown preprocessing Video Format`.
 
 | Format        | Layout / dtype                                       | `x_plus_ml_vart` | `x_plus_ml_ort` | `spatial_mt_ml_ort` |
 | ------------- | ---------------------------------------------------- | :--------------: | :-------------: | :-----------------: |
@@ -166,9 +198,7 @@ The `resizing-type` field selects the scaling policy applied during pre-processi
   "scale-g": 0.017507,
   "scale-b": 0.017429,
   "colour-format": "RGBP",
-  "resizing-type": "PANSCAN",
-  "in-mem-bank": 2,
-  "out-mem-bank": 2
+  "resizing-type": "PANSCAN"
 }
 ```
 
@@ -183,9 +213,7 @@ The `resizing-type` field selects the scaling policy applied during pre-processi
   "scale-g": 1.0,
   "scale-b": 1.0,
   "colour-format": "RGBX",
-  "resizing-type": "LETTERBOX",
-  "in-mem-bank": 2,
-  "out-mem-bank": 2
+  "resizing-type": "LETTERBOX"
 }
 ```
 

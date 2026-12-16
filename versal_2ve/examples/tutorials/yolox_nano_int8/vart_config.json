@@ -6,11 +6,5 @@
             "ai-analyzer-profiling": true
         }
     },
-    "ifms-config": [
-        {
-            "name": "onnx::DequantizeLinear_229",
-            "file": "inputSubBO_vaiml_par_0_id_0_0_0_trim.bin"
-        }
-    ],
     "ofms-dir": "output"
 }

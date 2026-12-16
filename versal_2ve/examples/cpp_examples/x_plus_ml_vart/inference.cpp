@@ -162,7 +162,12 @@ static void print_tensor_info(const std::vector<InferTensorInfo>& infos, AppLogL
     string shape_str = vector_to_string(infos[i].meta.shape);
     APP_LOG(AppLogLevel::DEBUG, log_level, "Tensor[%ld] name: %s", i, infos[i].meta.name.c_str());
     APP_LOG(AppLogLevel::DEBUG, log_level, "Tensor[%ld] shape: %s", i, shape_str.c_str());
-    APP_LOG(AppLogLevel::DEBUG, log_level, "Tensor[%ld] size: %ld", i, infos[i].meta.size_in_bytes);
+    APP_LOG(AppLogLevel::DEBUG, log_level, "Tensor[%ld] size (elements): %zu", i, infos[i].meta.size);
+    APP_LOG(AppLogLevel::DEBUG, log_level, "Tensor[%ld] size_in_bytes: %zu", i, infos[i].meta.size_in_bytes);
+    APP_LOG(AppLogLevel::DEBUG, log_level, "Tensor[%ld] allocation_size_in_bytes: %zu", i,
+            infos[i].meta.allocation_size_in_bytes);
+    APP_LOG(AppLogLevel::DEBUG, log_level, "Tensor[%ld] strides: %s", i,
+            vector_to_string(infos[i].meta.strides).c_str());
     APP_LOG(AppLogLevel::DEBUG, log_level, "Tensor[%ld] memory_layout: %s", i,
             get_memory_layout_string(infos[i].meta.memory_layout).c_str());
     APP_LOG(AppLogLevel::DEBUG, log_level, "Tensor[%ld] data_type: %s", i,
@@ -575,6 +580,7 @@ bool Inference::process_video_frame(BatchedFrames&& input_frames,
     output_frame.iteration_number = iteration_number;
     output_frame.inference_output = std::move(inference_results);
     output_frame.scale_info = std::move(scale_info);
+    output_frame.src_frames_consumed = static_cast<uint32_t>(batch_size);
 
     // Push results to output queue
     if (!output_queue_.push(output_frame)) {
@@ -672,11 +678,18 @@ BatchedTensors Inference::run_inference_on_frame(BatchedFrames input_frames,
   std::vector<std::vector<vart::NpuTensor>> batch_out_nputensors;
   BatchedTensors all_output_tensors;  //[batch][tensors]
 
-  batch_out_nputensors.reserve(actual_batch_size);
-  all_output_tensors.reserve(actual_batch_size);
+  // Symmetric models (input and output batch sizes equal) produce one output per input
+  // frame, so a partial final batch must produce a matching partial number of outputs.
+  // Asymmetric models always produce a fixed output_batch_size, regardless of how many
+  // input frames were in this call.
+  const uint32_t actual_output_batch_size = (model_info->batch_size == model_info->output_batch_size)
+                                                ? actual_batch_size
+                                                : model_info->output_batch_size;
+  batch_out_nputensors.reserve(actual_output_batch_size);
+  all_output_tensors.reserve(actual_output_batch_size);
 
-  // Process each batch element
-  for (unsigned int b = 0; b < actual_batch_size; ++b) {
+  // Process each output batch element
+  for (unsigned int b = 0; b < actual_output_batch_size; ++b) {
     // Acquire output tensors (same pool used for all batches)
     auto tensors = acquire_output_tensors();
     if (tensors.empty()) {
@@ -864,6 +877,10 @@ bool Inference::create_inference_runner() {
   /* Assumption we always has one input tensor and of size H*W*C */
   config_.batch_size = runner_->get_batch_size(vart::TensorDirection::INPUT);
   config_.output_batch_size = runner_->get_batch_size(vart::TensorDirection::OUTPUT);
+  if (config_.output_batch_size == 0) {
+    APP_LOG(AppLogLevel::ERROR, config_.log_level, "[%s] Runner reported output batch size of 0", inst_name_.c_str());
+    return false;
+  }
   APP_LOG(AppLogLevel::DEBUG, config_.log_level, "[%s] Input batch size: %u, Output batch size: %u",
           inst_name_.c_str(), config_.batch_size, config_.output_batch_size);
   config_.num_in_tensors = runner_->get_num_input_tensors();
@@ -989,7 +1006,7 @@ bool Inference::create_output_tensor_pools() {
     uint32_t pool_depth = config_.output_batch_size * INFERENCE_QUEUE_DEPTH;
 
     for (unsigned int i = 0u; i < config_.num_out_tensors; ++i) {
-      uint32_t buf_size = config_.out_tensors_info[i].meta.size_in_bytes;
+      uint32_t buf_size = config_.out_tensors_info[i].meta.allocation_size_in_bytes;
 
       if (!buf_size) {
         APP_LOG(AppLogLevel::ERROR, config_.log_level, "Invalid output tensor size: %d", buf_size);

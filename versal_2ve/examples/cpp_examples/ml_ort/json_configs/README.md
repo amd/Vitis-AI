@@ -47,7 +47,7 @@ Let us consider the following example of a matrix multiplication model, which ac
 
 ```
 
-#### Description of the `inference-config` object
+### Description of the `inference-config` object
 
 | Field                        | Type              | Description                                                                 | Example Value                 |
 |------------------------------|-------------------|-----------------------------------------------------------------------------|-------------------------------|
@@ -55,7 +55,7 @@ Let us consider the following example of a matrix multiplication model, which ac
 | `ifms-config`                | Array of Objects  | List of input feature maps (IFMs) info required by the model-file.          | See below                     |
 | `execution-provider-options` | Object            | Options for the Vitis AI execution provider used during compilation.        | See below                     |
 
-#### Description of `ifms-config` Array
+### Description of `ifms-config` Array
 
 `ifms-config` is an array containing information about the input tensors for the specified model file.
 
@@ -64,7 +64,7 @@ Let us consider the following example of a matrix multiplication model, which ac
 | name    | String | Input tensor name of the onnx model.<br>Get the names of a model by utilizing common/utils/get_onnx_in_out.py script.      | `"input_name"`     |
 | file    | String | Path to input data file | `"file_path.bin"`  |
 
-#### Description of `execution-provider-options` Object
+### Description of `execution-provider-options` Object
 
 `execution-provider-options` contains the options that were used during the compilation of the model.
 

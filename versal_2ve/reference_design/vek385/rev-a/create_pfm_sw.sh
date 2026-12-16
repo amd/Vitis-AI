@@ -70,7 +70,7 @@ fi
 
 cd $CUR_DIR/sw/yocto/
 
-source $CUR_DIR/repopull_default-edf.sh
+source $CUR_DIR/../../common/sw/yocto/repopull_default-edf.sh
 if [ $? -ne 0 ]; then
   echo repopull_default-edf.sh failed;
   return 1
@@ -106,7 +106,10 @@ fi
 # Generate versal-2ve-2vm-vek385-multidomain machine-conf using sdt output from hw build
 gen-machineconf parse-sdt \
 	--hw-description $SDT_OUTPUT \
-	--template $MACHINE_YAML
+	--template $MACHINE_YAML || {
+  echo "ERROR: gen-machineconf parse-sdt failed"
+  return 1
+}
 
 # xilinx-bootbin: generate boot.bin for OSPI/JTAG
 if MACHINE=versal-2ve-2vm-vek385-multidomain bitbake edf-ospi; then
@@ -118,5 +121,9 @@ fi
 
 # Run Yocto script to generate linux-kernel Image and rootfs
 cd $CUR_DIR/sw/yocto
-source create_yocto.sh
+if ! source create_yocto.sh; then
+  echo "failed to build Linux kernel image and rootfs (create_yocto.sh)"
+  cd $CUR_DIR
+  return 1
+fi
 cd $CUR_DIR

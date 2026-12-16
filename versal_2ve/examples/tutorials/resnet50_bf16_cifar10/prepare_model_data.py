@@ -4,19 +4,24 @@
 """Download the CIFAR-10 dataset and export the CIFAR-10 ResNet-50 to ONNX.
 
 The dataset is fetched from https://www.cs.toronto.edu/~kriz/cifar.html and
-extracted into ``data/``. The fine-tuned weights shipped with this tutorial
-(``models/resnet_trained_for_cifar10.pt``) are loaded into the ResNet-50
-architecture and exported to ``models/resnet_trained_for_cifar10.onnx``.
+extracted into ``data/``. The CIFAR-10 trained weights shipped with this
+tutorial (``models/resnet_trained_for_cifar10.pt``, stored with Git LFS) are
+loaded into the ResNet-50 architecture and exported to
+``models/resnet_trained_for_cifar10.onnx``.
 
-Pass ``--train`` (optionally with ``--num_epochs``) to fine-tune the model
-yourself instead of using the provided weights.
+Pass ``--train`` (optionally with ``--num_epochs N``, default 1) to train the
+model yourself from randomly initialized weights instead of using the provided
+weights. This overwrites ``models/resnet_trained_for_cifar10.pt``.
 """
 
 import argparse
 import random
+import shutil
 import sys
 import tarfile
+import tempfile
 import urllib.request
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -28,17 +33,35 @@ from resnet_utils import get_directories, load_resnet_model
 CIFAR10_PYTHON_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
 CIFAR10_BINARY_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz"
 
+WEIGHTS_FILE = "resnet_trained_for_cifar10.pt"
+LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/"
+
 
 def get_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--num_epochs", type=int, default=0)
-    parser.add_argument("--train", action="store_true")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--train",
+        action="store_true",
+        help="train the model from randomly initialized weights instead of "
+        f"loading models/{WEIGHTS_FILE} (overwrites that file)",
+    )
+    parser.add_argument(
+        "--num_epochs",
+        type=int,
+        default=1,
+        help="number of training epochs used with --train (must be > 0, default: 1)",
+    )
     parser.add_argument(
         "--binary-data",
         action="store_true",
         help="also download the CIFAR-10 binary archive (used by C++ flows)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.train and args.num_epochs <= 0:
+        parser.error(f"--num_epochs must be > 0 when --train is used (got {args.num_epochs})")
+    return args
 
 
 def download_progress(block_num, block_size, total_size):
@@ -51,26 +74,76 @@ def download_progress(block_num, block_size, total_size):
             sys.stdout.write("\n")
 
 
-def download_data(data_dir, binary_data=False):
-    cifar_extracted = data_dir / "cifar-10-batches-py"
-    if cifar_extracted.exists():
-        print("CIFAR-10 data already exists, skipping download.")
-        return
+# (url, archive name, extracted directory, files that must exist when complete)
+CIFAR10_PYTHON = (
+    CIFAR10_PYTHON_URL,
+    "cifar-10-python.tar.gz",
+    "cifar-10-batches-py",
+    [f"data_batch_{i}" for i in range(1, 6)] + ["test_batch", "batches.meta"],
+)
+CIFAR10_BINARY = (
+    CIFAR10_BINARY_URL,
+    "cifar-10-binary.tar.gz",
+    "cifar-10-batches-bin",
+    [f"data_batch_{i}.bin" for i in range(1, 6)] + ["test_batch.bin", "batches.meta.txt"],
+)
 
-    archives = [(CIFAR10_PYTHON_URL, data_dir / "cifar-10-python.tar.gz")]
-    if binary_data:
-        archives.append((CIFAR10_BINARY_URL, data_dir / "cifar-10-binary.tar.gz"))
 
-    for url, path in archives:
-        if path.exists() and not tarfile.is_tarfile(path):
-            print(f"{path.name} is corrupted, re-downloading...")
-            path.unlink()
-        if not path.exists():
-            print(f"Downloading {path.name}...")
-            urllib.request.urlretrieve(url, path, reporthook=download_progress)
-        print(f"Extracting {path.name}...")
+def _is_complete(extracted_dir, expected_files):
+    return extracted_dir.is_dir() and all(
+        (extracted_dir / name).is_file() for name in expected_files
+    )
+
+
+def _archive_is_valid(path):
+    """Read the whole archive: tarfile.is_tarfile() only checks the header and
+    accepts a truncated download."""
+    try:
         with tarfile.open(path) as f:
-            f.extractall(data_dir, filter="data")
+            f.getmembers()
+        return True
+    except (tarfile.TarError, EOFError, OSError):
+        return False
+
+
+def _download(url, path):
+    # Download to a .part file and rename it only when complete, so an
+    # interrupted download never leaves a truncated archive under the final name.
+    part = path.with_name(path.name + ".part")
+    part.unlink(missing_ok=True)
+    print(f"Downloading {path.name}...")
+    urllib.request.urlretrieve(url, part, reporthook=download_progress)
+    part.replace(path)
+
+
+def download_data(data_dir, binary_data=False):
+    datasets = [CIFAR10_PYTHON] + ([CIFAR10_BINARY] if binary_data else [])
+
+    for url, archive_name, extracted_name, expected_files in datasets:
+        extracted = data_dir / extracted_name
+        if _is_complete(extracted, expected_files):
+            print(f"CIFAR-10 data already exists in {extracted_name}, skipping download.")
+            continue
+
+        archive = data_dir / archive_name
+        if archive.exists() and not _archive_is_valid(archive):
+            print(f"{archive_name} is incomplete or corrupted, re-downloading...")
+            archive.unlink()
+        if not archive.exists():
+            _download(url, archive)
+            if not _archive_is_valid(archive):
+                archive.unlink()
+                sys.exit(f"ERROR: downloaded {archive_name} is corrupted; please run the script again.")
+
+        # Extract into a temporary directory and move the result into place, so
+        # an interrupted extraction never leaves a partial dataset directory.
+        print(f"Extracting {archive_name}...")
+        with tempfile.TemporaryDirectory(dir=data_dir, prefix=".extract-") as tmp:
+            with tarfile.open(archive) as f:
+                f.extractall(tmp, filter="data")
+            if extracted.exists():
+                shutil.rmtree(extracted)
+            (Path(tmp) / extracted_name).replace(extracted)
 
 
 # For updating learning rate
@@ -147,32 +220,55 @@ def train_model(num_epochs, models_dir, data_dir):
 
     # Test the model
     model.eval()
-    if num_epochs:
-        with torch.no_grad():
-            correct = 0
-            total = 0
-            for images, labels in test_loader:
-                images = images.to(device)
-                labels = labels.to(device)
-                outputs = model(images)
-                _, predicted = torch.max(outputs.data, 1)
-                total += labels.size(0)
-                correct += (predicted == labels).sum().item()
-            print(
-                "Accuracy of the model on the test images: {} %".format(
-                    100 * correct / total
-                )
+    with torch.no_grad():
+        correct = 0
+        total = 0
+        for images, labels in test_loader:
+            images = images.to(device)
+            labels = labels.to(device)
+            outputs = model(images)
+            _, predicted = torch.max(outputs.data, 1)
+            total += labels.size(0)
+            correct += (predicted == labels).sum().item()
+        print(
+            "Accuracy of the model on the test images: {} %".format(
+                100 * correct / total
             )
+        )
 
     # Save the model weights
     model.to("cpu")
-    torch.save(model.state_dict(), str(models_dir / "resnet_trained_for_cifar10.pt"))
+    torch.save(model.state_dict(), str(models_dir / WEIGHTS_FILE))
     return model
+
+
+def check_weights_file(weights):
+    """Fail with an actionable message if the weights are missing or are an
+    un-fetched Git LFS pointer instead of the real checkpoint."""
+    if not weights.exists():
+        sys.exit(
+            f"ERROR: {weights} not found.\n"
+            "Fetch it with 'git lfs pull', or train the model yourself with\n"
+            "  python3 prepare_model_data.py --train --num_epochs <N>"
+        )
+    with open(weights, "rb") as f:
+        head = f.read(len(LFS_POINTER_PREFIX))
+    if head == LFS_POINTER_PREFIX:
+        sys.exit(
+            f"ERROR: {weights} is a Git LFS pointer file, not the model weights.\n"
+            "The repository was cloned without Git LFS (or the LFS object was not\n"
+            "downloaded). Install Git LFS and fetch the weights from the repository root:\n"
+            "  git lfs install\n"
+            "  git lfs pull --include \"versal_2ve/examples/tutorials/resnet50_bf16_cifar10/models/*.pt\"\n"
+            "Alternatively, train the model from randomly initialized weights with\n"
+            "  python3 prepare_model_data.py --train --num_epochs <N>"
+        )
 
 
 def load_trained_model(models_dir):
     model = load_resnet_model()
-    weights = models_dir / "resnet_trained_for_cifar10.pt"
+    weights = models_dir / WEIGHTS_FILE
+    check_weights_file(weights)
     # weights_only=True: the checkpoint is a plain state_dict, no pickled code.
     model.load_state_dict(torch.load(str(weights), map_location="cpu", weights_only=True))
     return model

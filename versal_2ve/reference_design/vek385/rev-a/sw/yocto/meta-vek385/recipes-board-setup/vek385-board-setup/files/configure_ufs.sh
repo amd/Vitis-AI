@@ -1,4 +1,9 @@
 #!/bin/bash
+#
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
 set -u
 
 UFS_CONFIG_FILE="/etc/ufs_config/ufsconfig_64gb"

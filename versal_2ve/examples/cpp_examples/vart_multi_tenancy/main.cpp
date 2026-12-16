@@ -75,6 +75,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -513,17 +515,35 @@ int main(int argc, char* argv[]) {
 
     if (benchmark) {
       double avg_infer_ms = infer_ms / static_cast<double>(iterations);
-      /* The tenant models run concurrently, so avg_infer_ms is the wall-clock latency of one
-       * parallel pass in which each model completes a single inference. Throughput is therefore
-       * the per-model FPS, comparable to single-model results, not an aggregate across models.
-       * Concurrently-running tenants may have different Data Parallelism sizes (dp_size - the
-       * number of HW instances each model runs on in parallel), so no single dp_size applies
-       * here - the plain (unannotated) formatter is used. */
-      double throughput_fps = (avg_infer_ms > 0.0) ? (1000.0 / avg_infer_ms) : 0.0;
-
-      std::cout << "\n";
-      print_perf_table({{"Average Inference Time", fmt_ms_per_inference(avg_infer_ms)},
-                        {"Average Throughput", fmt_fps(throughput_fps)}});
+      /* avg_infer_ms = time of one parallel pass (one execute per model);
+       * per-model FPS = dp_size * tensor_N * 1000 / avg_infer_ms */
+      std::vector<PerfEntry> entries;
+      for (size_t i = 0; i < models.size(); ++i) {
+        const size_t dp_size = models[i]->get_input_batch_size();
+        uint32_t tensor_n = 1U;
+        try {
+          const auto tensor_type = models[i]->get_ifm_alloc_tensor_type();
+          const auto& infos = models[i]->get_input_tensors_info(tensor_type);
+          if (!infos.empty()) {
+            const uint32_t n = get_batch_from_memory_layout(infos[0]);
+            if (n > 0U) {
+              tensor_n = n;
+            }
+          }
+        } catch (const std::exception&) {
+          tensor_n = 1U;
+        }
+        const double throughput_fps =
+            (avg_infer_ms > 0.0)
+                ? (static_cast<double>(dp_size) * static_cast<double>(tensor_n) * 1000.0 / avg_infer_ms)
+                : 0.0;
+        entries.push_back(
+            {"Model_" + std::to_string(i + 1), fmt_ms_per_inference(avg_infer_ms, dp_size), fmt_fps(throughput_fps)});
+      }
+      if (!entries.empty()) {
+        std::cout << "\n";
+        print_perf_table("Model", entries);
+      }
     }
 
   } catch (const std::exception& e) {

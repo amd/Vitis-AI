@@ -16,7 +16,7 @@ Note: Example model names, JSON files, and commands are for reference only. Modi
 
 `vart_zerocopy` is a C++ sample application based on ``VART-X`` and ``VART-ML`` that demonstrates zero-copy and non-zero-copy flows across the complete end-to-end pipeline: preprocess -> inference -> postprocess.
 
-Under the hood it is a VART-X preprocess + `vart::Runner` inference + VART-X postprocess pipeline that can run in two tensor-binding flavours: zero-copy (HW tensor type, default) and non-zero-copy (CPU tensor type, `-c` / `--non-zero-copy`). Each run prints a per-frame benchmark block so the two flows can be compared by invoking the binary twice. Defaults are ImageNet-style ResNet-50 classification; retarget for other models by editing the in-source `pipeline_cfg` and preprocess/postprocess setup.
+Under the hood it is a VART-X preprocess + `vart::Runner` inference + VART-X postprocess pipeline that can run in two tensor-binding flavors: zero-copy (HW tensor type, default) and non-zero-copy (CPU tensor type, `-c` / `--non-zero-copy`). Each run prints a per-frame benchmark block so the two flows can be compared by invoking the binary twice. Defaults are ImageNet-style ResNet-50 classification; retarget for other models by editing the in-source `pipeline_cfg` and preprocess/postprocess setup.
 
 **Operating modes:**
 
@@ -61,7 +61,7 @@ vart_zerocopy -i <image.jpg> -m <model_path> [-c | --non-zero-copy] [-n <N> | --
 
 - Image path (`-i` / `--image`; jpg file).
 - Compiled model path (`-m` / `--model-dir`; as described under [Arguments](#arguments)).
-- On target, the application expects the preprocess xclbin at `/run/media/mmcblk0p1/x_plus_ml.xclbin` and the default ResNet-50 label file at `/etc/vai/models/resnet50_int8/data/imagenet-classes-1000.txt`. Both paths are hardcoded in the binary; change them via the [Hardcoded Configuration](#hardcoded-configuration-change-here-for-your-model) table if your layout differs.
+- On target, the application expects the preprocess xclbin at `/run/media/mmcblk0p1/x_plus_ml.xclbin`, the memory-bank file at `/run/media/mmcblk0p1/image_processing.cfg`, and the default ResNet-50 label file at `/etc/vai/models/resnet50_int8/data/imagenet-classes-1000.txt`. The xclbin and label paths are hardcoded; the memory banks come from `/run/media/mmcblk0p1/image_processing.cfg`. See [Preprocess memory banks](#preprocess-memory-banks).
 
 ### Output
 
@@ -171,6 +171,24 @@ The CPU IFM dtype that the runner exposes is decided by the compiled model. For 
 >
 > **CMA is not required for the non-zero-copy mode.** In CPU tensor type the runner accepts plain host memory (stack or heap, e.g. `new` / `malloc` / `std::vector`) as well; wrap the buffer with `NpuTensor(meta, host_ptr, MemoryType::USER_POINTER_NON_CMA)` and pass it to `Runner::execute()`. The runner does the same internal CPU<->HW translation either way. What changes is only where the runner reads the input bytes from (a CMA buffer in the dma-buf case, a plain host buffer in the `USER_POINTER_NON_CMA` case).
 
+## Preprocess memory banks
+
+The HLS preprocess `VideoFrame`s are allocated on the XRT memory-group indexes in `/run/media/mmcblk0p1/image_processing.cfg`:
+
+```ini
+[mem-bank]
+in-mem-bank: <index>
+out-mem-bank: <index>
+```
+
+`in-mem-bank` is the preprocess input frame (decoded BGR). `out-mem-bank` is the preprocess output, which is also the NPU IFM: the app exports that frame and passes the dma-buf fd to the runner. These indexes are the `MEM_TOPOLOGY` indexes of the xclbin that was loaded for preprocess. The application does not choose them; the packaged `image_processing.cfg` does.
+
+`/run/media/mmcblk0p1/image_processing.cfg` is the file packaged with the overlay (`vitis_prj/vitis_kernels_config/image_processing/image_processing.cfg`). The board setup script copies `/overlay/image_processing.cfg` to `/run/media/mmcblk0p1/image_processing.cfg` next to `x_plus_ml.xclbin`.
+
+`vart_zerocopy` reads those keys through `load_image_processing_mem_banks()` in `cpp_examples/common/include/common/app_utils.hpp`. The JSON-driven applications (`x_plus_ml_vart`, `x_plus_ml_ort`, `spatial_mt_ml_ort`) read the same file through `resolve_image_processing_mem_banks()` in the same header, which also lets `preprocess-config.in-mem-bank` / `out-mem-bank` override a key. `vart_zerocopy` has no JSON, so it has no override. A new application should use one of these two functions rather than a fixed index. For all of them, startup fails if the file is missing, and also if a key is missing from the file and the JSON or is not an integer in `0..255`. There is no fallback index.
+
+The NPU output buffer is not taken from this file. `vart_zerocopy` allocates it with `runner->allocate_npu_tensor()`, which is the VART-ML allocator. Other applications that only need NPU buffers should use that API (or `xrt::bo` with the runner `cma_index`) rather than `image_processing.cfg`.
+
 ## Hardcoded Configuration (change here for your model)
 
 Configuration is kept in source. If your platform/model differs, update the following:
@@ -180,7 +198,7 @@ Configuration is kept in source. If your platform/model differs, update the foll
 | Xclbin path | `pipeline_cfg::kXclbinPath` in `vart_zerocopy.cpp` | `/run/media/mmcblk0p1/x_plus_ml.xclbin` | preprocess xclbin is at a different path |
 | Device index | `pipeline_cfg::kDeviceIndex` in `vart_zerocopy.cpp` | `1` | XRT device index differs on target |
 | Preprocess backend | `pipeline_cfg::kPreprocessHls` in `vart_zerocopy.cpp` | `true` | use software preprocess (`false`) instead of HLS (`true`) |
-| Preprocess mem banks | `pipeline_cfg::kPreprocessInputMemBank`, `pipeline_cfg::kPreprocessOutputMemBank` in `vart_zerocopy.cpp` | `2`, `2` | platform memory-bank mapping differs |
+| Preprocess mem banks | `[mem-bank]` `in-mem-bank` / `out-mem-bank` in `/run/media/mmcblk0p1/image_processing.cfg` | required from that file | the file or a key is missing, or the index is wrong. Startup fails in that case. |
 | App batch size | `pipeline_cfg::kBatchSize` in `vart_zerocopy.cpp` | `1` | model batch size is not 1 |
 | Preprocess constants | `resnet50_preprocess_info` in `vart_zerocopy.cpp` | ImageNet mean/scale + PANSCAN defaults | model requires different normalization or resize policy |
 | Postprocess fields | `make_inline_postprocess_json()` in `vart_zerocopy.cpp` | `topk`, `label-file-path`, `post-process-print`, `quant-scale-factors` | labels/topk/scale behavior differs |

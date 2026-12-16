@@ -81,7 +81,7 @@ The number of operators accelerated on the NPU is displayed.
 To get more details about compilation results you can display the content of the file `my_cache_dir/resnet18.a1_in1k/final-vaiml-pass-summary.txt`:
 
 ```
---------- Final Summary of VAIML Pass ----------
+-------- Final Summary of VAIML Pass ----------
 OS: Linux X64
 Model: ....../resnet18.a1_in1k.onnx
 Model signature: ......
@@ -98,15 +98,21 @@ Compiler Information
   Recipes: mlopslib
   DP size: 1
   TP size: 1
+  Optimize Level: 2
+  Preferred Data Storage: auto
+  Threshold GOPs Percent: 20
+  Logging Level: info
+  ai_analyzer_profiling: false
+  ai_analyzer_enhanced_profiling: false
   Preemption: disabled
   Model data type: float32
 Number of operators in the model: 49
-GOPs of the model: 3.64388
+GOPs of the model: 3.64291
 Number of operators supported by VAIML: 49 (100.000%)
-GOPs supported by VAIML: 3.644 (100.000%)
+GOPs supported by VAIML: 3.643 (100.000%)
 Number of subgraphs supported by VAIML: 1
 Number of operators offloaded by VAIML: 49 (100.000%)
-GOPs offloaded by VAIML: 3.644 (100.000%)
+GOPs offloaded by VAIML: 3.643 (100.000%)
 Number of subgraphs offloaded by VAIML: 1
 Number of partitions offloaded to NPU: 1
 Number of partitions executed on CPU: 0
@@ -117,15 +123,15 @@ Stats for offloaded subgraphs
 Subgraph vaiml_par_0 stats: 
     Type: npu
     Operators: 49 (100.000%)
-    GOPs : 3.644 (100.000%)  OPs: 3,643,881,552
+    GOPs : 3.643 (100.000%)  OPs: 3,642,905,552
     bf16 ops %: 99.731
 
 Compilation Information
-  Frontend (FE): 17.5 s (6.2%)
-  Backend (BE): 261.9 s (93.2%)
-    AIE Compile: 74.4 s (26.5%)
-  Overhead (partitioner, cache, etc.): 1.6 s (0.6%)
-  Total: 281.0 s
+  Frontend (FE): 25.2 s (10.6%)
+  Backend (BE): 210.8 s (88.9%)
+    AIE Compile: 61.0 s (25.7%)
+  Overhead (partitioner, cache, etc.): 1.1 s (0.5%)
+  Total: 237.0 s
 ```
 
 3. Refer to Vitis AI User Guide for Versal AI Edge Series Gen 2, boot up the AIE-ML_v2 board, and setup environment:
@@ -150,10 +156,10 @@ The script runs four inferences of the model and displays messages similar to th
 
 ```
 Running 4 inferences, comparing CPU and NPU outputs
-Iteration   1: Max absolute difference = 0.228190, Root mean squared error = 0.085001
-Iteration   2: Max absolute difference = 0.231800, Root mean squared error = 0.086444
-Iteration   3: Max absolute difference = 0.248591, Root mean squared error = 0.092887
-Iteration   4: Max absolute difference = 0.177171, Root mean squared error = 0.069008
+Iteration   1: Max absolute difference = 0.189888, Root mean squared error = 0.050891
+Iteration   2: Max absolute difference = 0.229915, Root mean squared error = 0.049573
+Iteration   3: Max absolute difference = 0.164909, Root mean squared error = 0.050342
+Iteration   4: Max absolute difference = 0.112605, Root mean squared error = 0.034601
 Inference Done!
 ```
 
@@ -175,23 +181,33 @@ The output includes the number of operators offloaded to the NPU and the number 
 ...... stat.cpp:198] Actually running on NPU      1
 ......
 Running 4 inferences, comparing CPU and NPU outputs
-......
-Iteration   1: Max absolute difference = 0.211893, Root mean squared error = 0.075283
-......
-Iteration   2: Max absolute difference = 0.220449, Root mean squared error = 0.082772
-......
-Iteration   3: Max absolute difference = 0.169577, Root mean squared error = 0.055290
-......
-Iteration   4: Max absolute difference = 0.223119, Root mean squared error = 0.077367
+Iteration   1: Max absolute difference = 0.122284, Root mean squared error = 0.033478
+Iteration   2: Max absolute difference = 0.149255, Root mean squared error = 0.041245
+Iteration   3: Max absolute difference = 0.144382, Root mean squared error = 0.040543
+Iteration   4: Max absolute difference = 0.129307, Root mean squared error = 0.039077
 Inference Done!
 ```
 
-If you want to see the column usage, add file xrt.ini to the working directory, and put following contents in `xrt.ini`:
+Optionally, when the compiled model is deployed, the runtime output can indicate how many columns are used on the NPU. Add the following configuration to an ``xrt.ini`` file on the board where you run the inference:
 
 ```
 [Runtime]
 verbosity=7
 ```
+
+XRT does not read ``xrt.ini`` from the current working directory. Place the file in the directory of the application executable. For a Python application, this is the directory of the Python interpreter, typically ``/usr/bin``. To print it, run:
+
+```
+python3 -c "import os, sys; print(os.path.dirname(os.path.realpath(sys.executable)))"
+```
+
+For example, when the interpreter is in ``/usr/bin``:
+
+```
+sudo cp xrt.ini /usr/bin/
+```
+
+As a non-root user, you can instead set the ``XRT_INI_PATH`` environment variable to the path of the ``xrt.ini`` file. When you run the inference as root, XRT ignores ``XRT_INI_PATH``, so place the file in the directory of the application executable.
 
 And then run the inference. The output contains information as follows:
 

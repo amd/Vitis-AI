@@ -8,7 +8,7 @@ Although these operations can be performed in software on the APU, implementing 
 
 This document describes the two Vitis HLS PL IPs — **Preprocess** and **AI Layout Formatter** — that are connected back-to-back in the PL region of the Versal Adaptive SoC. Together, they convert the ISP Secondary Path output into AI-ready tensors written to DDR for NPU consumption.
 
-> **Note:** In the VEK385 streaming reference design, both IPs are configured for the **INT8** data type. For detailed API signatures and template parameter descriptions, refer to the [Vitis Vision Library documentation](https://docs.amd.com/r/en-US/Vitis_Libraries/vision/overview.html_5_7).
+> **Note:** In the VEK385 streaming reference design, the hardware instantiates **6 pairs** of Preprocess + AI Layout Formatter IPs (one pair per camera lane, across Tile0, Tile1, and Tile2). Both IPs are configured for the **INT8 + BF16** data types with the **NHWC, NCHW, HCWNC4** layouts enabled. Preprocess instances 0 and 1 (Tile0) use URAM; instances 2–5 (Tile1, Tile2) do not use URAM. For detailed API signatures and template parameter descriptions, refer to the [Vitis Vision Library documentation](https://docs.amd.com/r/en-US/Vitis_Libraries/vision/overview.html_5_7).
 
 ---
 
@@ -46,12 +46,12 @@ The IP is highly configurable: most parameters are set as compile-time macros pa
 
 IP Parameter Configuration is split between compile-time (fixed in the PL bitstream) and runtime (programmed through the standard V4L2 / Media Controller interfaces):
 
-- **Compile-time (fixed when the IP is built in Vivado):** NPPC, the enabled input/output data types, enabled output layouts, `RGB2RGBA`, channel order, and maximum resolution. These cannot be changed on the target — changing them requires rebuilding the bitstream. For the template/parameter definitions, see the [Vitis Vision Library — Preprocess IP documentation](https://docs.amd.com/r/en-US/Vitis_Libraries/vision/overview.html_5_7).
+- **Compile-time (fixed when the IP is built in Vivado):** NPPC, the enabled input/output data types, enabled output layouts, `RGB2RGBA`, channel order, and maximum resolution. These cannot be changed on the target — changing them requires rebuilding the bitstream. For the template/parameter definitions, see the [Vitis Vision Library — Preprocess IP documentation](https://docs.amd.com/r/en-US/Vitis_Libraries/vision/overview.html_5_7). For a step-by-step guide on enabling additional data types (e.g., BF16, FP16, FP32) and layouts (e.g., HCWNC8), see [Enabling New Data Types and Layouts](enabling_new_datatypes_and_layouts.md).
 - **Runtime (programmed per model on the target):**
   - **Resolution and format** are set on the preprocess sub-device pads with `media-ctl`: pad `:0` is the RGB input, pad `:1` is the tensor output.
   - **Normalization (`alpha`/`beta`) and the INT8 output Q-format (`ibits`)** are set as V4L2 controls (`preprocess_param_alpha_{1,2,3}`, `preprocess_param_beta_{1,2,3}`, `preprocess_int8_out_ibits`) on the preprocess `/dev/v4l-subdevN`, computed from the model's mean/scale/quant-scale-factor by `compute_preprocess_params.sh`.
 
-The `run_4cam_*` scripts (`/etc/vvas/examples/camera/`) perform exactly these steps. For example, the YOLOx-M runner configures each camera as follows (1920×1080 RGB input → 640×640 tensor output):
+The `camera_run_*` scripts (`/etc/vvas/examples/camera/`) perform exactly these steps. For example, the YOLOx-M runner configures each camera as follows (1920×1080 RGB input → 640×640 tensor output):
 
 ```bash
 # Resolution & format set on the preprocess entity pads via media-ctl
@@ -303,7 +303,7 @@ The Preprocess and AI Layout Formatter IPs are exposed to the Linux kernel via V
 
 > **Input vs. output format control points:** In this design the pipeline formats are set on the **sub-device pads with `media-ctl`** (`media-ctl -V`, i.e. `--set-v4l2`), while the capture pixel format is chosen at the **video node**:
 > - **Pad formats (resolution + media-bus code)** — set on the preprocess entity pads with `media-ctl -V`: the input pad `:0` uses a media-bus code such as `RGB888_1X24` / `RBG888_1X24` (see the *Preprocess IP Input Formats* table below), and the tensor output pad `:1` uses a media-bus code such as `RGBA8888_1X32`.
-> - **Video-node capture format** — the V4L2 FourCC in the *Preprocessed Output Formats* table (e.g. `HCWNC4_8_4_4`) is the pixel format requested at the `/dev/videoN` node. It can be set explicitly with `v4l2-ctl --set-fmt-video`, but the reference `run_4cam_*` scripts instead let the capture application negotiate it via GStreamer `v4l2src` caps (e.g. `video/x-raw,format=RGBx,width=640,height=640`).
+> - **Video-node capture format** — the V4L2 FourCC in the *Preprocessed Output Formats* table (e.g. `HCWNC4_8_4_4`) is the pixel format requested at the `/dev/videoN` node. It can be set explicitly with `v4l2-ctl --set-fmt-video`, but the reference `camera_run_*` scripts instead let the capture application negotiate it via GStreamer `v4l2src` caps (e.g. `video/x-raw,format=RGBx,width=640,height=640`).
 >
 > In short: pad/link formats are configured through the media graph with `media-ctl -V`; the video-node buffer format is selected at `/dev/videoN` (via `v4l2-ctl` or GStreamer caps).
 
@@ -357,8 +357,39 @@ The Preprocess and AI Layout Formatter IPs are exposed to the Linux kernel via V
 
 ---
 
+## Resource Utilization
+
+The tables below show the per-instance resource utilization for the Preprocess and AI Layout Formatter IPs in the **default VEK385 design** (INT8 + BF16 data types, NHWC / NCHW / HCWNC4 layouts, NPPC = 4). Values are shown as a percentage of the total resources on the **xc2ve3858** device.
+
+### Preprocess IP — Per-Instance Resource Utilization
+
+| Resource | Used (per instance) | Total Device Resources | % Utilization |
+| --- | ---: | ---: | ---: |
+| Registers | 8,754 | 1,086,208 | 0.81% |
+| CLB LUTs | 11,935 | 543,104 | 2.20% |
+| SLICE | 2,350 | 67,888 | 3.46% |
+| Block RAM Tile | 24 | 1,342 | 1.79% |
+| URAM | 15 | 118 | 12.71% |
+| DSP Slices | 63 | 2,064 | 3.05% |
+
+### AI Layout Formatter IP — Per-Instance Resource Utilization
+
+| Resource | Used (per instance) | Total Device Resources | % Utilization |
+| --- | ---: | ---: | ---: |
+| Registers | 14,485 | 1,086,208 | 1.33% |
+| CLB LUTs | 31,796 | 543,104 | 5.86% |
+| SLICE | 5,721 | 67,888 | 8.43% |
+| Block RAM Tile | 25 | 1,342 | 1.86% |
+| URAM | 0 | 118 | 0.00% |
+| DSP Slices | 12 | 2,064 | 0.58% |
+
+> **Note:** For resource utilization of other data type and layout configurations (INT8-only, INT8+BF16+FP16, INT8+FP16+FP32, INT8+HCWNC8), see [Enabling New Data Types and Layouts — Resource Utilization](enabling_new_datatypes_and_layouts.md#resource-utilization).
+
+---
+
 ## Additional References
 
 | Resource | Link |
 | --- | --- |
 | Vitis Vision Library — Preprocess IP UG | [Vitis Libraries — Vision Overview](https://docs.amd.com/r/en-US/Vitis_Libraries/vision/overview.html_5_7) |
+| Enabling New Data Types and Layouts | [enabling_new_datatypes_and_layouts.md](enabling_new_datatypes_and_layouts.md) |

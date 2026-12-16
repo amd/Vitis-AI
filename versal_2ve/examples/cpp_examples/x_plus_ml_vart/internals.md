@@ -104,7 +104,7 @@ The single main thread is a priority-based scheduler that drains completion queu
 4. Updates `frames_submitted` and `frames_completed` atomic counters; the main loop continues while `frames_in_pipeline = frames_submitted - frames_completed > 0` or `more_input` is `true`.
 5. Sleeps briefly when no work was done in the iteration to keep idle CPU usage low.
 
-The loop also enforces a **pipeline idle timeout**: if no frame completes for `pipeline_timeout_seconds` (`30s` in normal runs, `5s` when `--benchmark` is set), the loop logs `[WARNING] Application exited with N frames still in pipeline` and exits early. This timeout is the externally observable behaviour documented in [README.md](README.md) under "Additional Considerations". After the loop exits, the main thread calls `flush_pipeline()` (stops every component and drains residual frames) and then `destroy_all_context()` before returning.
+The loop also enforces a **pipeline idle timeout**: if no frame completes for `pipeline_timeout_seconds` (`30s` in normal runs, `5s` when `--benchmark` is set), the loop logs `[WARNING] Application exited with N frames still in pipeline` and exits early. This timeout is the externally observable behavior documented in [README.md](README.md) under "Additional Considerations". After the loop exits, the main thread calls `flush_pipeline()` (stops every component and drains residual frames) and then `destroy_all_context()` before returning.
 
 ## Pipeline Shutdown
 

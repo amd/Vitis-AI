@@ -531,9 +531,14 @@ static bool parse_model_config(AppContext* ctx, uint32_t idx) {
           preprocess_cfg.preprocess_info.symmetric_padding =
               config.get<bool>("preprocess-config.symmetric-padding", false);
         }
-        /* Read the input and output memory bank indices for  pre-processing module */
-        preprocess_cfg.in_mem_bank = config.get<uint8_t>("preprocess-config.in-mem-bank");
-        preprocess_cfg.out_mem_bank = config.get<uint8_t>("preprocess-config.out-mem-bank");
+        /* [mem-bank] in image_processing.cfg is the default. A JSON key wins. The file is required. */
+        const ResolvedImageProcessingMemBanks mem_banks = resolve_image_processing_mem_banks(config);
+        preprocess_cfg.in_mem_bank = mem_banks.in_mem_bank;
+        preprocess_cfg.out_mem_bank = mem_banks.out_mem_bank;
+        APP_LOG(AppLogLevel::INFO, log_level, "image_processing.cfg: %s  mem banks in=%u from %s out=%u from %s",
+                mem_banks.cfg_path.c_str(), preprocess_cfg.in_mem_bank,
+                mem_banks.in_from_json ? "JSON" : mem_banks.cfg_path.c_str(), preprocess_cfg.out_mem_bank,
+                mem_banks.out_from_json ? "JSON" : mem_banks.cfg_path.c_str());
         try {
           preprocess_cfg.quant_scale_factor_conf_set = true;
           preprocess_cfg.quant_scale_factor = config.get<float>("preprocess-config.quant-scale-factor");
@@ -803,7 +808,7 @@ int read_user_inputs(int argc, char* argv[], AppContext* ctx) {
         break;
       case 1:  // --runs
       {
-        const uint32_t MAX_ALLOWED_ITERATIONS = 10000;  // 10K
+        const uint32_t MAX_ALLOWED_ITERATIONS = std::numeric_limits<uint32_t>::max();
         char* endptr;
         unsigned long val = strtoul((optarg != nullptr) ? optarg : "1", &endptr, 10);
         if (*endptr != '\0' || val == 0) {
@@ -1258,6 +1263,7 @@ int main(int argc, char* argv[]) {
     int64_t model_total_batches = model_full_batches + (model_remaining_frames > 0 ? 1 : 0);
 
     if (model_remaining_frames > 0) {
+      // TODO maintain partial batches count per run
       APP_LOG(AppLogLevel::INFO, log_level, "(%ld full batches, 1 partial with %ld frames)", model_full_batches,
               model_remaining_frames);
     } else {
@@ -1300,7 +1306,13 @@ int main(int argc, char* argv[]) {
        * already sums only the enabled stages (disabled stages contribute 0), so inference-free
        * configs are handled correctly. This matches x_plus_ml_ort and spatial_mt_ml_ort so pipeline
        * FPS is directly comparable across apps. */
-      const double pipeline_fps = (avg_pipeline_latency > 0.0) ? (1000.0 / avg_pipeline_latency) : 0.0;
+      uint32_t tensor_batch_size = 1;
+      if (has_inference && !ctx.inference[i]->get_config().in_tensors_info.empty()) {
+        const auto& inputs = ctx.inference[i]->get_config().in_tensors_info;
+        tensor_batch_size = get_batch_from_memory_layout(inputs[0].meta);
+      }
+      const double pipeline_fps =
+          (avg_pipeline_latency > 0.0) ? ((1000.0 / avg_pipeline_latency) * static_cast<double>(tensor_batch_size)) : 0.0;
 
       /* One row per stage; the Models column is populated only on the first (PreProcess) row.
        * Throughput is reported only for the Pipeline row. */

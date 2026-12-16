@@ -1,0 +1,55 @@
+From: AMD VCU team
+Date: 2026-11-09
+Subject: [PATCH] al_riscv: derive the MCU I/D offset on the single-MCU path
+
+parse_single_mcu_dt() hardcoded mcu->offset to 0, so the MCU address window
+was never moved onto the firmware buffer. Only parse_mcu_subnode() (the
+multi-MCU path) called get_mcu_offset(), and the generated device tree has no
+mcu* child nodes.
+
+Separately, common_setup_dma() stored reserved_mem_start as a CPU address
+while mcu->fw_phys_addr comes from dma_alloc_coherent() and is a bus address.
+Where dma-ranges applies these differ, and fw_phys_addr - offset wrapped.
+
+Store the reserved memory start as a bus address via phys_to_dma() so the
+offset follows dma-ranges, and use resource_size() for the length (the old
+expression was one byte short).
+
+Upstream-Status: Pending [supplied by the AMD VCU team, not yet in
+                 github.com/Xilinx/vcu2-modules]
+Signed-off-by: Rohit Consul <rohit.consul@amd.com>
+---
+diff --git a/al_riscv/al_common.c b/al_riscv/al_common.c
+index 06a7b1b..efcb906 100644
+--- a/al_riscv/al_common.c
++++ b/al_riscv/al_common.c
+@@ -7,6 +7,7 @@
+ #include <asm/byteorder.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/dma-direct.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/module.h>
+@@ -1026,7 +1027,8 @@ static int parse_single_mcu_dt(struct al_common_dev *dev)
+ 
+ 	mcu->regs = dev->regs;
+ 	mcu->regs_info = &dev->regs_info;
+-	mcu->offset = 0;
++	mcu->offset =
++		get_mcu_offset(dev->reserved_mem_start, dev->reserved_mem_size);
+ 	mcu->clk_rate = 0;
+ 
+ 	/* Parse clock from device level */
+@@ -1394,8 +1396,9 @@ static int common_setup_dma(struct al_common_dev *common)
+ 		return -EINVAL;
+ 	}
+ 
+-	common->reserved_mem_start = r.start;
+-	common->reserved_mem_size = r.end - r.start;
++	/* MCU offset is in the device's bus address space (dma-ranges) */
++	common->reserved_mem_start = phys_to_dma(dev, r.start);
++	common->reserved_mem_size = resource_size(&r);
+ 
+ 	common_dbg(common, "Reserved memory: 0x%llx, size: 0x%lld\n",
+ 		   (u64)common->reserved_mem_start, common->reserved_mem_size);

@@ -1,5 +1,7 @@
 {
   "preprocess-config": {
+    "kernel-name": "image_processing:{image_processing_1}",
+    "kernel-config": "/run/media/mmcblk0p1/image_processing.cfg",
     "mean-r": 0,
     "mean-g": 0,
     "mean-b": 0,
@@ -7,9 +9,7 @@
     "scale-g": 1.0,
     "scale-b": 1.0,
     "colour-format": "RGBX",
-    "resizing-type": "LETTERBOX",
-    "in-mem-bank": 2,
-    "out-mem-bank": 2
+    "resizing-type": "LETTERBOX"
   },
   "inference-config": {
     "model-file": "/etc/vai/models/yolox_m_int8/yolox_m_int8.rai",

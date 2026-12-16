@@ -1,19 +1,14 @@
 # DDR bandwidth profiling — VEK385 (Versal 2VE T50)
 
-XSDB Tcl scripts to measure **DDRMC5E** hardware bandwidth on the **VEK385 RevB** board during inference (or any DDR-heavy workload).
+XSDB Tcl to measure DDRMC5E traffic on VEK385 RevB during inference (or any DDR-heavy workload).
 
-Configurable **4 / 8 / 16 ms** hardware windows, automatic `n` from `DDR_FREQ_MHZ`, JTAG poll calibration at `mc_read`, and idle-based auto-stop.
-
-These are directional profiling scripts. Reported GB/s values are approximate. Each CSV value is derived from hardware performance-monitor sampling over a programmed window (`HW_WINDOW_MS` / `INTERVAL_EXP`), read periodically over JTAG. Results can vary with sample window, XSDB/`mrd` latency, poll interval, boot/storage path, and whether the workload is steady or bursty. Treat numbers as approximate, and prefer the same window, host path, and workload setup when comparing runs.
+`mc_read_ddr_bandwidth.tcl` puts the DC monitors in **single-shot** mode so CAS counters accumulate for the run. It waits until traffic exceeds the rate threshold, writes one CSV row every 300 ms, and stops after consecutive idle polls. Bytes come from `reg_config0.width_per_ch` × BL16.
 
 ---
 
 ## Scripts
 
-| Script | Purpose |
-|--------|---------|
-| `init_ddrmc_perf_counters.tcl` | One-time setup: unlock NPI, stop scrub, and program DC perf monitors on **5** DDR channels for the selected hardware window (`HW_WINDOW_MS` → `INTERVAL_EXP`). |
-| `mc_read_ddr_bandwidth.tcl` | Selects DPC, measures JTAG read time once, then repeatedly reads all channel counters. Each sample reflects bandwidth over the **last completed hardware window**; rows with `TOTAL_BW` above the active threshold are written to CSV. If the board is idle at start, the script **waits** for DDR traffic (it does not exit immediately). After traffic was seen, it **stops** when inference ends (default: **10** consecutive polls at or below the idle threshold). Prints a summary on exit. |
+`mc_read_ddr_bandwidth.tcl` — unlock NPI, stop scrub, enable single-shot counters, wait for traffic, log CSV, print a summary.
 
 ---
 
@@ -22,169 +17,91 @@ These are directional profiling scripts. Reported GB/s values are approximate. E
 | Item | Value |
 |------|--------|
 | Device | Versal 2VE T50 Rev B — **ve2-xc2ve3858** |
-| DDR channels | **5** (DDR0–DDR4 in NPI order) |
-| Default `DDR_FREQ_MHZ` | **1050.42** (must match actual DDR clock for correct GB/s) |
-| XSDB target | DPC — `target -set -filter {name =~ "*DPC*"}` (JTAG or OSPI boot) |
+| DDR controllers | **5** (DDR0–DDR4) |
+| XSDB target | DPC — `target -set -filter {name =~ "*DPC*"}` |
 
-**DDRMC5E base addresses (init / counter bases):**
+**DDRMC5E bases:** DDR0 `0xF6540000`, DDR1 `0xF6630000`, DDR2 `0xF6B70000`, DDR3 `0xF6EC0000`, DDR4 `0xF6FA0000`
 
-| Channel | Base |
-|---------|------|
-| DDR0 | `0xF6540000` |
-| DDR1 | `0xF6630000` |
-| DDR2 | `0xF6B70000` |
-| DDR3 | `0xF6EC0000` |
-| DDR4 | `0xF6FA0000` |
+**Registers (`mc_read_ddr_bandwidth.tcl`):**
 
-**Read addresses used by `mc_read`:** `base + 0x1070` (READ), `base + 0x1078` (WRITE).
+- `reg_config0` `base + 0x0220` — `num_ch`, `width_per_ch`
+- DC0: ctrl `+0x105C`, READ `+0x1070`/`+0x1074`, WRITE `+0x1078`/`+0x107C`
+- DC1 if two channels: ctrl `+0x10B0`, READ `+0x10C4`/`+0x10C8`, WRITE `+0x10CC`/`+0x10D0`
+- `*_hi` [15:0] = CAS [47:32]; bit 16 = overflow (counter saturates)
 
-For **x4 AIE** studies, compare **DDR0–DDR3**; DDR4 (x1) may carry more host/CMA traffic.
+For **x4 AIE** studies, compare **DDR0–DDR3**; DDR4 may carry more host/CMA traffic.
 
 ---
 
 ## Prerequisites
 
-- Board booted to Linux from **OSPI + SD** (recommended). NFS root can add extra DDR traffic and skew bandwidth comparisons; use OSPI+SD for accurate measurements.
-- XSDB connected (JTAG).
-- Run Tcl from this directory (or `cd` here before `source`) so CSV paths are predictable.
+- Linux from **OSPI + SD** (NFS root adds extra DDR traffic).
+- XSDB over JTAG. `source` the Tcl from this directory.
 
 ---
 
-## Recommended workflow
-
-### 1. XSDB — connect and init
+## Workflow
 
 ```tcl
 connect
-# Optional — must be set before init if you change them:
-# set HW_WINDOW_MS 8
-# set DDR_FREQ_MHZ 1050.42
-
-source init_ddrmc_perf_counters.tcl
+# optional: set DDR_BW_MIN_ACTIVE_GBPS 0.2
+source mc_read_ddr_bandwidth.tcl
 ```
 
-`init` prints chosen `INTERVAL_EXP` (`n`) and actual hardware window (ms). JTAG poll timing is **measured when you `source mc_read`** (see Timing parameters).
-
-### 2. Linux — start inference
-
-Example:
+Start the workload on Linux at any time; the script waits.
 
 ```bash
 ml_vart --app-config /etc/vai/ml_vart/json_configs/ml_vart_config.json --benchmark --runs 5000
 ```
 
-Start the workload **before** or **while** logging runs. Counters only reflect traffic while DDR is active.
+### Start / stop
 
-### 3. XSDB — start logging
+1. Poll every `DDR_BW_POLL_MS` (default **30** ms).
+2. Start when per-poll rate > `DDR_BW_MIN_ACTIVE_GBPS` (default **0.2 GB/s**). Baseline is the last idle sample.
+3. Stop after `DDR_BW_IDLE_POLLS` polls (default **30**, about **1 s**) at or below that rate.
 
-```tcl
-source mc_read_ddr_bandwidth.tcl
-```
+Idle Linux still generates some DDR traffic, so stop is a rate threshold. A quiet gap shorter than about 1 s does not end the capture. Override with `DDR_BW_IDLE_POLLS`.
 
-**You may** `source mc_read` **before** the app starts: the script waits until `TOTAL_BW > MIN_TOTAL_BW_CSV` (default **0.05 GB/s**), printing `Waiting for DDR traffic...`.
+### Output
 
-**Default stop behavior:**
+Console: per-channel Read/Write CAS and bytes on all **5** MCs. `width_per_ch=1` → 32-bit → 64 B/CAS; `=2` → 16-bit → 32 B/CAS.
 
-1. Log CSV rows only when `TOTAL_BW > 0.05` GB/s.
-2. After traffic was seen, exit after **10** consecutive polls with `TOTAL_BW ≤ 0.05` GB/s (`STOP_AFTER_CONSECUTIVE_IDLE_SAMPLES`).
+CSV `vek385_ddr_capture_<YYYYMMDD_HHMMSS>.csv`, one row every **300 ms**:
 
-The script does **not** exit immediately on an idle board; it waits for traffic first.
+- `*_RD_MB` / `*_WR_MB` — MB in that 300 ms slot
+- `AVG_BW_GBPS` — rate for that slot
+- `Total_Incremental_GB` — cumulative GB since traffic started
 
-**Output file** (current directory):
-
-`output_vek385_ddr<MHz>_n<n>_hw<window>ms_poll<poll>ms.csv`
-
-Example: `output_vek385_ddr1050MHz_n22_hw3.993ms_poll5ms.csv`
-
-On exit, mean `TOTAL_BW` over logged rows is printed.
+A slot at or below `DDR_BW_MIN_ACTIVE_GBPS` is held. If traffic returns above the threshold, the held rows are written; if capture stops on idle, they are dropped.
 
 ---
 
-## Optional information
+## Optional variables
 
-The sections below are **not required to run** the workflow (`connect` → `init` → `ml_vart` → `mc_read`). They are reference material for tuning hardware windows and poll timing, understanding the GB/s formula, CSV layout, and advanced `mc_read` options.
-
-## Timing parameters
-
-Two independent knobs (easy to confuse):
-
-| Topic | What it controls |
-|-------|------------------|
-| **A. Hardware window** | Length of each DDR counter slice → **GB/s in each CSV column** |
-| **B. JTAG poll spacing** | How often XSDB reads counters → **time between CSV rows** |
-
-They are **not** the same: a ~16 ms hardware window can still produce a new CSV row only every ~73 ms if JTAG is slow.
-
-### A. Hardware counter window (`init`)
-
-Set before `source init_ddrmc_perf_counters.tcl`:
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `HW_WINDOW_MS` | `4` | Target window: **4**, **8**, or **16** ms only |
-| `DDR_FREQ_MHZ` | `1050.42` | DDR clock for GB/s formula and picking `n` |
-| `INTERVAL_EXP` (`n`) | *(auto)* | Nearest integer `n` so ~2^n/(freq×1000) ≈ `HW_WINDOW_MS` |
-
-The monitor only supports discrete windows (~2^n), not exact 4.000 ms. At **DDR_FREQ_MHZ = 1050.42**:
-
-| `HW_WINDOW_MS` (you set) | Typical `n` | ~Actual HW window |
-|--------------------------|------------|-------------------|
-| 4 | 22 | ~3.99 ms |
-| 8 | 23 | ~7.99 ms |
-| 16 | 24 | ~15.97 ms |
-
-`mc_read` can recompute `n` if you re-source it without re-init; changing `HW_WINDOW_MS` usually means set it again and re-run `init`.
-
-### B. JTAG poll interval (`mc_read`)
-
-On each normal `source mc_read_ddr_bandwidth.tcl`, the script measures one `ddr_bw_all` and sets:
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `XSDB_LOOP_MS_ESTIMATE` | measured | ms for all `mrd` over JTAG (e.g. ~60–75 ms on VEK, 5 MCs) |
-| `TARGET_EFF_POLL_MS` | `HW_WINDOW_MS + 1` | Ideal row period if JTAG were fast (4→5, 8→9, 16→17 ms) |
-| `POLL_INTERVAL_MS` | auto | `max(0, TARGET_EFF_POLL_MS − XSDB_LOOP_MS_ESTIMATE)` |
-
-**VEK385:** JTAG loop is usually **longer** than `HW_WINDOW_MS + 1`, so `POLL_INTERVAL_MS` is often **0** and row spacing ≈ measured loop. `mc_read` prints this in its banner.
-
-**Overrides (optional):** `MANUAL_XSDB_LOOP_MS_ESTIMATE` + `XSDB_LOOP_MS_ESTIMATE`, or `MANUAL_POLL_INTERVAL_MS` + `POLL_INTERVAL_MS`, before `source mc_read`.
-
-**`MEASURE_LOOP_TIME` (optional, usually leave alone):** Every normal `source mc_read_ddr_bandwidth.tcl` already runs the JTAG probe and sets poll timing — you do **not** set anything for that. Only use `set MEASURE_LOOP_TIME 1` if you want the same probe **without** CSV logging (timing-only). That value **sticks in the XSDB session**; if CSV never starts and you see `MEASURE_LOOP_TIME=1: calibration done`, run `unset MEASURE_LOOP_TIME` (or `set MEASURE_LOOP_TIME 0`) once, then `source mc_read` again.
-
----
-
-## Bandwidth formula
-
-Each CSV value is GB/s for the **last completed hardware window** (not a long software average):
-
-```text
-BW (GB/s) = (raw / 2^INTERVAL_EXP) × 32 × DDR_FREQ_MHZ × 1e6 × 2 / 1e9
-```
-
-`raw` from `dc0_perf_mon_1` (+0x1070) or `dc0_perf_mon_2` (+0x1078). Poll interval does **not** enter the formula.
-
----
-
-## Optional XSDB variables (`mc_read`)
+Set in xsdb before `source`.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `MIN_TOTAL_BW_CSV` | `0.05` | Active traffic threshold (GB/s) |
-| `STOP_AFTER_CONSECUTIVE_IDLE_SAMPLES` | `10` | Idle polls after traffic before stop |
-| `RUN_DURATION_SEC` | `0` | Wall-clock cap (0 = disabled) |
-| `VERBOSE_OUTPUT` | `0` | Per-channel prints |
-| `MEASURE_LOOP_TIME` | `0` (default) | Leave unset/`0` for normal CSV runs (probe runs automatically). `1` = probe then exit — only for timing-only; clear before logging if you set `1` |
-| `MANUAL_XSDB_LOOP_MS_ESTIMATE` | unset | If set, skip auto probe; use your `XSDB_LOOP_MS_ESTIMATE` |
-| `MANUAL_POLL_INTERVAL_MS` | unset | If set, skip auto poll math; use your `POLL_INTERVAL_MS` |
-| `MC_READ_STOP_AFTER_ACTIVE_SAMPLES` | — | If set before `source`, stop after N active rows (test mode) |
+| `DDR_BW_POLL_MS` | `30` | Poll period (ms) for start/stop |
+| `DDR_BW_CSV_INTERVAL_MS` | `300` | CSV row period (ms) |
+| `DDR_BW_MIN_ACTIVE_GBPS` | `0.2` | Busy/idle rate threshold (GB/s) |
+| `DDR_BW_IDLE_POLLS` | `30` | Idle polls before stop (~1 s at DDR_BW_POLL_MS=30) |
+
+After programming, the script checks `sngl` and `enable` are 1. It warns if a counter decreases or the overflow flag is set.
 
 ---
 
-## CSV columns
+## Notes / limitations
 
-`DDR0_READ,DDR0_WRITE,DDR0_TOTAL,…,DDR4_READ,DDR4_WRITE,DDR4_TOTAL,TOTAL_READ,TOTAL_WRITE,TOTAL_BW`
+- **BW duration is application wall time**, not inference-only time. It includes host processing around each run, not just NPU execute.
+- **Model init and load** sit in that span. Load traffic starts the capture (rate > 0.2 GB/s). For a large model this can be > 1s and will pull the reported average BW down, especially on short jobs.
+- Run at least **1–2 minutes** of inference for a usable estimate. Use a longer `--runs` count for larger models so load is a small fraction of the span.
+- **Total bytes transferred is the reliable figure** (accumulated CAS). For inference bandwidth without load/app overhead:
 
-All values in **GB/s**.
+  \(\text{BW} = \text{total bytes} / (N_{\text{runs}} \times t_{\text{per inference}})\)
+
+  Use the per-inference time from `ml_vart --benchmark`, not the Tcl BW duration.
+- Average BW from the script can still shift slightly with start/stop poll timing and extra DDR from the boot/rootfs path (for example NFS).
 
 ---
 

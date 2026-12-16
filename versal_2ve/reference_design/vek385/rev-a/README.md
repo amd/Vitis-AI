@@ -1,5 +1,6 @@
 ## Sources to build the Vitis platform design, Linux components and Vitis AI Engine example application for VEK385
 
+<!--
 ## Copyright and license statement
 
 Copyright (C) 2025 Advanced Micro Devices, Inc.
@@ -8,7 +9,7 @@ Licensed under the Apache License, Version 2.0 (the "License"); you may not use 
 [http://www.apache.org/licenses/LICENSE-2.0](http://www.apache.org/licenses/LICENSE-2.0).
 
 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
-
+-->
 ### Prerequisites
 Before building any of these sources, ensure the following environment is set:
 ```markdown
@@ -49,28 +50,8 @@ Run the following script to build programmable logic (PL) and AI Engine kernels
 ```bash
 source create_vitis_app.sh
 ```
-It generates PL and AI Engine PDI and overlay dtbo files in the `artifacts` folder:
-- x_plus_ml.pdi
-- x_plus_ml.dtbo
-### Prepare the UFS boot image from artifacts
-Before generating the UFS boot image:
-
-- Install `sdk.sh` to set up the sysroot environment required for UFS image creation:
-
-```bash
-sdk.sh -y -d <path_to_sysroot_install>
-```
-
-- Source the sysroot environment:
-
-```bash
-unset LD_LIBRARY_PATH
-source <path_to_sysroot_install>/environment-setup-*
-```
-
-Run the following script to generate the UFS boot image.  
-This process may take a few minutes to complete.
-
-```bash
-source create_ufs_image.sh
-```
+The script generates the PL and AI Engine artifacts, along with the overlay device tree file, in the artifacts directory:
+- x_plus_ml.pdi - Programmable Device Image (PDI)
+- x_plus_ml.dtbo - Device Tree Overlay (DTBO)
+- x_plus_ml.xclbin - Vitis acceleration binary
+- image_processing.cfg - Application configuration file

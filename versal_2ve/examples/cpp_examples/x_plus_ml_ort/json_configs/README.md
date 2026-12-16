@@ -89,9 +89,7 @@ This JSON configuration contains the following sections:
     "scale-b": 0.017429,
     "colour-format": "RGBP_FLOAT",
     "maintain-aspect-ratio": true,
-    "resizing-type": "PANSCAN",
-    "in-mem-bank": 2,
-    "out-mem-bank": 2
+    "resizing-type": "PANSCAN"
   },
   "inference-config": {
     "model-file": "/etc/vai/models/resnet50_int8/resnet50_int8.onnx",
@@ -136,6 +134,8 @@ This JSON configuration contains the following sections:
 ### preprocess-config
 
 See [preprocessing_config.md](../../../docs/preprocessing_config.md) for the full `preprocess-config` schema, `kernel-name` discovery, `colour-format` selection and accepted values, resizing modes, and worked examples.
+
+`x_plus_ml_ort` reads `[mem-bank]` from `/run/media/mmcblk0p1/image_processing.cfg` on the board, or from the path in `kernel-config` when that field is set. `in-mem-bank` and `out-mem-bank` in this JSON are optional and, when set, override the same key in `/run/media/mmcblk0p1/image_processing.cfg`. That file must exist. A bank missing from both stops startup. A pipeline whose model JSON has no `preprocess-config` (inference-only) does not use these banks and does not open the file.
 
 ---
 
@@ -209,7 +209,7 @@ Used with classification and detection postprocessors (e.g. `SOFTMAX`, `TOPK`, `
 | font        | integer | OpenCV font type; `3` = `FONT_HERSHEY_COMPLEX`                             |
 | thickness   | integer | Stroke thickness in pixels for label text and bounding boxes               |
 | y-offset    | integer | Vertical offset in pixels for label placement on the frame                 |
-| label-color | array   | Per-pipeline-level colour — each entry has `level`, `red`, `green`, `blue` |
+| label-color | array   | Per-pipeline-level color — each entry has `level`, `red`, `green`, `blue` |
 
 #### Segmentation
 
@@ -218,6 +218,6 @@ Used with segmentation postprocessors (e.g. `SOFTMAXSEG`, `ARGMAXSEG`).
 | Field      | Type    | Description                                                                          |
 | ---------- | ------- | ------------------------------------------------------------------------------------ |
 | mask-level | integer | Pipeline level at which the segmentation mask is applied (1-indexed)                 |
-| classes    | array   | Per-class colour map — each entry has `name`, `red`, `green`, `blue` (one per class) |
+| classes    | array   | Per-class color map — each entry has `name`, `red`, `green`, `blue` (one per class) |
 
 For the full field reference, see [metaconvert_config.md](../../../docs/metaconvert_config.md).

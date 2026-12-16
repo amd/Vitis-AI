@@ -369,9 +369,10 @@ bool AppPostProcess::process_inference_result(const InferenceResult& result) {
   auto duration = chrono::duration_cast<chrono::microseconds>(end_time - start_time).count();
   total_time_ += duration;
 
-  // Send single completion notification for the batch (with actual batch size for partial batch support)
+  // Report src_frames_consumed so completion accounting matches what the file reader submitted.
   if (completion_queue_) {
-    ProcessingComplete completion(result.iteration_number, result.frame_index, config_.instance_id, batch_size);
+    ProcessingComplete completion(result.iteration_number, result.frame_index, config_.instance_id,
+                                  result.src_frames_consumed);
     if (!completion_queue_->push(completion)) {
       if (state_.load() == ThreadState::RUNNING) {
         APP_LOG(AppLogLevel::WARNING, config_.log_level,
@@ -380,8 +381,8 @@ bool AppPostProcess::process_inference_result(const InferenceResult& result) {
       }
     } else {
       APP_LOG(AppLogLevel::DEBUG, config_.log_level,
-              "[%s] Sent completion notification: iter=%ld, batch_start_frame=%d (batch_size=%u)", inst_name_.c_str(),
-              result.iteration_number, result.frame_index, batch_size);
+              "[%s] Sent completion notification: iter=%ld, batch_start_frame=%d (src_frames_consumed=%u)",
+              inst_name_.c_str(), result.iteration_number, result.frame_index, result.src_frames_consumed);
     }
   }
 

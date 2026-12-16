@@ -1,0 +1,65 @@
+&{/reserved-memory} {
+
+    /* Reserved CMA memory regions for video capture (VCAP) pipeline.
+     * Each 256 MB region is dedicated to one of the 6 VCAP nodes (6 ISP cores
+     * across TILE0/TILE1/TILE2), with each VCAP node handling streaming from a
+     * single camera sensor. The V4L2 framework allocates buffers from these
+     * regions to store image data received from the ISP and preprocess IPs
+     * before passing frames to downstream consumers (e.g., display or AI
+     * inference engines). 256 MB supports 4K RGB buffers per pipeline.
+     *
+     * update_mipi_dtsi.py assigns vcap_visp_ss_N -> cma_128m_N by ISP instance
+     * order (visp_ss_00, _01, _10, _11, _20, _21).
+     *
+     * Placed immediately above app_bank0, which custom_x1x4_vcu2.dtsi puts
+     * at 0x500_8000_0000 with a size of 8 GiB.  These six regions and the pools
+     * in custom_x1x4_vcu2.dtsi share one address space and neither file sees the
+     * other, so any change to a base or a size in either one has to be checked
+     * against both.  The codec imports these frames, so they must also stay
+     * inside the window hw/common/vcu2_ddr_remap.tcl programs into the NMU --
+     * that window covers the full 16 GiB behind NoC_LPDDRX4, so anything in
+     * this cell qualifies.
+     */
+    cma_128m_0:video_cma_isp0_t0@50280000000 {
+        compatible = "shared-dma-pool";
+        reusable;
+        reg = <0x502 0x80000000 0x00 0x10000000>;
+    };
+
+    cma_128m_1:video_cma_isp1_t0@50290000000 {
+        compatible = "shared-dma-pool";
+        reusable;
+        reg = <0x502 0x90000000 0x00 0x10000000>;
+    };
+
+    cma_128m_2:video_cma_isp0_t1@502a0000000 {
+        compatible = "shared-dma-pool";
+        reusable;
+        reg = <0x502 0xa0000000 0x00 0x10000000>;
+    };
+
+    cma_128m_3:video_cma_isp1_t1@502b0000000 {
+        compatible = "shared-dma-pool";
+        reusable;
+        reg = <0x502 0xb0000000 0x00 0x10000000>;
+    };
+
+    cma_128m_4:video_cma_isp0_t2@502c0000000 {
+        compatible = "shared-dma-pool";
+        reusable;
+        reg = <0x502 0xc0000000 0x00 0x10000000>;
+    };
+
+    cma_128m_5:video_cma_isp1_t2@502d0000000 {
+        compatible = "shared-dma-pool";
+        reusable;
+        reg = <0x502 0xd0000000 0x00 0x10000000>;
+    };
+
+};
+
+/* TILE2 ISP (RPU8) calib pool: base DT labels this rproc_E_0_8_calib_load, not
+ * rproc_D_2_8_calib_load. Alias for pl.dtsi overlays generated before the fix. */
+&{/__symbols__} {
+    rproc_D_2_8_calib_load = "/reserved-memory/rpu8_calib_load";
+};

@@ -139,7 +139,7 @@ For **YOLOv7 with in-graph NMS**, the compiler splits the graph into **three** p
 
 - **`vaiml_cpu_subgraph_0`** (CPU) — input-side processing, like **`QuantizeLinear`**, that prepares tensors consumed by the NPU partition.
 - **`vaiml_par_0`** (NPU) — main INT8 compute partition (backbone, neck, and head).
-- **`vaiml_cpu_subgraph_1`** (CPU) — output-side FP32 tail that runs **`decode`** and **`NonMaxSuppression`** on NPU outputs.
+- **`vaiml_cpu_subgraph_1`** (CPU) — output-side FP32 tail that runs the remaining decode operations (for example `Cast`, `Mul`, `Add`, `Gather`, `Reshape`) and **`NonMaxSuppression`** on NPU outputs.
 
 ### How the partition looks in the graph
 
@@ -151,7 +151,7 @@ At this boundary, the input-side CPU subgraph finishes its work (including `Quan
 
 **NPU (`vaiml_par_0`) → `vaiml_cpu_subgraph_1`**
 
-At this boundary, the NPU partition completes the backbone, neck, and head, and passes outputs to the second CPU subgraph, which runs `decode` and `NonMaxSuppression` in FP32.
+At this boundary, the NPU partition completes the backbone, neck, and head, and passes outputs to the second CPU subgraph, which runs the remaining decode operations and `NonMaxSuppression` in FP32.
 
 ![Partition between NPU partition and CPU subgraph 1](images/cpu_subgraph_1.png)
 
@@ -169,12 +169,13 @@ For details on each pass and advanced configuration options, see the [CPU Partit
 
 ### Run compilation
 
-````bash
+```bash
 python3 compile.py \
   --model yolov7_NMS_MP_Calibrated.onnx \
   --cache_dir my_cache \
   --cache_key yolov7_NMS_MP_Calibrated \
   --config vitisai_config.json
+```
 
 ### Compiler output
 
@@ -187,7 +188,7 @@ Under **`my_cache/yolov7_NMS_MP_Calibrated/`** (from the sample flags above), ex
 
 ```bash
 python3 inspect_connectivity_metadata.py my_cache/yolov7_NMS_MP_Calibrated/connectivity_metadata.json
-````
+```
 
 The script prints **`execution_order`** and tensor edges. **For this YOLOv7 build**, that list should show **`vaiml_cpu_subgraph_0`**, then **`vaiml_par_0`**, then **`vaiml_cpu_subgraph_1`**, in order.
 

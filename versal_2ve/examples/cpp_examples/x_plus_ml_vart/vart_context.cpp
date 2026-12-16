@@ -467,6 +467,16 @@ static bool create_file_reader_context(AppContext* ctx) {
                 i, model_info.in_tensors_info.size());
         return false;
       }
+      /* .jpg/.jpeg/.nv12/.bgr supply one frame per device-batch slot. N > 1 is the
+       * batch stored in the tensor and is supported only for a .bin input. */
+      const uint32_t tensor_batch_size = get_batch_from_memory_layout(model_info.in_tensors_info[0].meta);
+      if (tensor_batch_size > 1u) {
+        APP_LOG(AppLogLevel::ERROR, log_level,
+                "Model %zu: input tensor '%s' has N=%u. N > 1 is not supported for .jpg, .jpeg, .nv12, or .bgr. "
+                "It is supported only for .bin input with preprocess-en:false.",
+                i, model_info.in_tensors_info[0].meta.name.c_str(), tensor_batch_size);
+        return false;
+      }
 
       // CLI override takes precedence
       if (!ctx->input_file_path.empty()) {
@@ -1417,12 +1427,14 @@ static bool drain_pipeline(AppContext* ctx) {
         // No postprocess consumer - we must drain to prevent blocking
         InferenceResult result;
         while (ctx->inf_outqs_vec[i]->try_pop(result)) {
-          // Update per-model counter for drained frames
+          // Use the per-result frame count, since actual batches can be smaller
+          // (partial batch) or differ from the configured size.
           if (i < ctx->frames_processed_per_model.size()) {
-            ctx->frames_processed_per_model[i] += ctx->batch_size_per_model[i];
+            ctx->frames_processed_per_model[i] += result.src_frames_consumed;
           }
-          frames_drained++;
-          APP_LOG(AppLogLevel::DEBUG, log_level, "Drained result from inference[%zu]: frame %d", i, result.frame_index);
+          frames_drained += result.src_frames_consumed;
+          APP_LOG(AppLogLevel::DEBUG, log_level, "Drained result from inference[%zu]: frame %d (%u frame(s))", i,
+                  result.frame_index, result.src_frames_consumed);
           // Note: Results are already written to disk by inference thread before push
           // We're just consuming to unblock the queue
         }
@@ -1436,13 +1448,13 @@ static bool drain_pipeline(AppContext* ctx) {
 
       ProcessingComplete complete;
       while (ctx->postproc_outqs_vec[i]->try_pop(complete)) {
-        // Update per-model counter for drained frames (use actual batch_size from completion)
+        // Update per-model counter for drained frames (use actual frame count from completion)
         if (i < ctx->frames_processed_per_model.size()) {
-          ctx->frames_processed_per_model[i] += complete.batch_size;
+          ctx->frames_processed_per_model[i] += complete.src_frames_consumed;
         }
-        frames_drained += complete.batch_size;
-        APP_LOG(AppLogLevel::DEBUG, log_level, "Drained %u frames from postprocess[%zu]: frame %d", complete.batch_size,
-                i, complete.frame_index);
+        frames_drained += complete.src_frames_consumed;
+        APP_LOG(AppLogLevel::DEBUG, log_level, "Drained %u frames from postprocess[%zu]: frame %d",
+                complete.src_frames_consumed, i, complete.frame_index);
       }
     }
 

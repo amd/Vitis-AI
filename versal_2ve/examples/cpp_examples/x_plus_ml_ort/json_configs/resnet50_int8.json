@@ -1,6 +1,7 @@
 {
   "preprocess-config": {
     "kernel-name": "image_processing:{image_processing_1}",
+    "kernel-config": "/run/media/mmcblk0p1/image_processing.cfg",
     "mean-r": 123.675,
     "mean-g": 116.28,
     "mean-b": 103.53,
@@ -8,9 +9,7 @@
     "scale-g": 0.017507,
     "scale-b": 0.017429,
     "colour-format" : "RGBP_FLOAT",
-    "resizing-type" : "PANSCAN",
-    "in-mem-bank" : 2,
-    "out-mem-bank" : 2
+    "resizing-type" : "PANSCAN"
   },
   "inference-config": {
     "model-file": "/etc/vai/models/resnet50_int8/resnet50_int8.onnx",

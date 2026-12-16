@@ -1,0 +1,72 @@
+{
+  "model-type": "qwen2.5-vl",
+  "preprocess-config": {
+    "image-mean": [
+      0.48145466,
+      0.4578275,
+      0.40821073
+    ],
+    "image-std": [
+      0.26862954,
+      0.26130258,
+      0.27577711
+    ]
+  },
+  "vision-encoder-config": {
+    "model-file": "<path to VisionEncoder .rai>",
+    "in-tensor-names": {
+      "pixel-values": "pixel_values"
+    },
+    "out-tensor-names": {
+      "image-features": "image_features"
+    },
+    "runner-options": {
+      "ai-analyzer-profiling": false,
+      "input-tensor-type": "HW",
+      "output-tensor-type": "HW"
+    }
+  },
+  "token-embedder-config": {
+    "model-file": "<path to TokenEmbedder .rai>",
+    "in-tensor-names": {
+      "input-ids": "input_ids"
+    },
+    "out-tensor-names": {
+      "inputs-embeds": "inputs_embeds"
+    },
+    "runner-options": {
+      "ai-analyzer-profiling": false,
+      "input-tensor-type": "CPU",
+      "output-tensor-type": "CPU"
+    }
+  },
+  "llm-config": {
+    "model-file": "<path to LLM decoder .rai>",
+    "max-new-tokens": 1024,
+    "in-tensor-names": {
+      "inputs-embeds": "inputs_embeds",
+      "attention-mask": "attention_mask",
+      "position-ids": "position_ids"
+    },
+    "out-tensor-names": {
+      "logits-name": "logits"
+    },
+    "runner-options": {
+      "ai-analyzer-profiling": false,
+      "input-tensor-type": "HW",
+      "output-tensor-type": "HW"
+    }
+  },
+  "tokenizer-config": {
+    "tokenizer-path": "<path to tokenizer directory containing tokenizer.json and tokenizer_config.json>",
+    "prompt-format": "chatml",
+    "system-prompt": ""
+  },
+  "sampler-config": {
+    "sampler": "greedy",
+    "seed": 0,
+    "temperature": 1.0,
+    "rep-penalty": 1.0,
+    "no-repeat-ngram": 0
+  }
+}

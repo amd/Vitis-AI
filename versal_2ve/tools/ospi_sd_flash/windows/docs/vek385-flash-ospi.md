@@ -6,7 +6,7 @@ Automates UG1787 (Board Setup) for VEK385 Rev-A/Rev-B on Windows 11.
 
 **Software:**
 - Windows 11 (PowerShell 5.1+ is built-in)
-- Vivado Lab 2026.1+ (provides XSDB and hw_server)
+- Vivado Lab 2026.1 (provides XSDB and hw_server)
 - Run PowerShell as **Administrator**
 
 No additional software installation is required -- no WSL2, no third-party tools.

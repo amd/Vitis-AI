@@ -244,9 +244,8 @@ int main(int argc, char* argv[]) {
     const double pre_ms = (pre_us / n) / 1000.0;
     const double inf_ms = (inf_us / n) / 1000.0;
     const double pst_ms = (pst_us / n) / 1000.0;
+    // inf_ms is per execute (one frame per execute here); pipeline = pre + inf + post per frame
     const double tot_ms = pre_ms + inf_ms + pst_ms;
-    // Pipeline throughput is the sequential end-to-end rate (1000 / total per-frame latency);
-    // this single-threaded demo runs preprocess -> infer -> postprocess in sequence.
     const double pipeline_fps = tot_ms > 0.0 ? (1000.0 / tot_ms) : 0.0;
 
     print_perf_table({"Category", "Time", "Throughput (FPS)"},

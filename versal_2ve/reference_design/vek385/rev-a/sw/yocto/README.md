@@ -16,5 +16,9 @@ Run the Yocto build script to generate the **rootfs**, **Kernel Image**, **\*.wi
 ```bash
 export YOCTO_TMP_DIR=<Set this variable only if user is using NFS mount path to run Yocto>
 source create_yocto.sh
+```
 
-
+### Shared sources
+`create_yocto.sh` and the common `meta-vitis-ai` recipes are shared with the other platforms and live in
+`versal_2ve/reference_design/common/sw/yocto/` (see its README); `create_yocto.sh` here is a symlink to it.
+This platform keeps its own board layer (`meta-vek385/`) in this directory. It has no `recipes-vaiml-models/` of its own: `create_yocto.sh` uses the models from `../../../rev-b/sw/yocto/recipes-vaiml-models/`.

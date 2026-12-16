@@ -36,6 +36,9 @@ examples/
     ├── spatial_mt_ml_ort/
     ├── vart_zerocopy/
     ├── vart_infer_async/
+    ├── vart_llm/
+    ├── vart_llm_server/
+    ├── vart_vlm/
     ├── vart_multimodel_seq/
     ├── vart_multi_tenancy/
     └── README.md                  # app catalog
@@ -103,25 +106,39 @@ The tables below are the reference overview:
 
 † **`x_plus_ml_vart`**: infer-only vs full E2E depends on JSON enablement of preprocess/postprocess (and related pipeline stages).
 
+#### LLM/VLM apps
+
+These apps run a large language model (LLM) or a vision-language model (VLM) on the NPU to generate text. `vart_vlm` also accepts an optional still image as context for its answer.
+
+> **Note:** These apps are supported only on the VEK385 Rev-B board.
+
+| App | Use Case | Stack | Multi-Model / AI Engine placement | Input | Output |
+|-----|----------|-------|-----------------------------|-------|--------|
+| [`vart_llm`](cpp_examples/vart_llm/) | Lets you chat with an LLM in the terminal. | `VART-ML` | One language model | Text entered at the prompt, or one question on the command line | Full reply, printed once generation completes; `--stream` prints it token by token |
+| [`vart_vlm`](cpp_examples/vart_vlm/) | Answers a question about a still image, or a text-only question. | `VART-ML` | Three graphs: the first encodes the picture and extracts the image features, the second encodes the text, and the third decodes the answer | A still image plus a question, or a question alone | Answer, printed with its stop reason and timings; `--stream` prints it token by token |
+| [`vart_llm_server`](cpp_examples/vart_llm_server/) | Serves an LLM through an OpenAI-compatible HTTP API, for clients such as the OpenAI Python SDK, curl, or Open WebUI. | `VART-ML` | One language model stays loaded; a list names others that can be loaded when asked | A chat message from another program or a web page | JSON reply, or server-sent events when `stream` is true |
+
 ### 2. Feature coverage matrix
 
-| Feature | `ml_ort` | `ml_vart` | `x_plus_ml_ort` | `x_plus_ml_vart` | `spatial_mt_ml_ort` | `vart_zerocopy` | `vart_multimodel_seq` | `vart_multi_tenancy` | `vart_infer_async` |
-|---------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **ORT + VitisAI EP** | ✓ | | ✓ | | ✓ | | | | |
-| **VART-ML runner** | | ✓ | | ✓ | | ✓ | ✓ | ✓ | ✓ |
-| **VART-X I/O pipeline** | | | ✓ | ✓ | ✓ | ✓ | | | |
-| **Infer-only flow** | ✓ | ✓ | | | | | ✓ | ✓ | ✓ |
-| **E2E vision flow** | | | ✓ | ✓ | ✓ | ✓ | | | |
-| **Multi-model (JSON)** | | | ✓ | ✓ | | | ✓ | ✓ | |
-| **Temporal sharing** | | | ✓ | ✓ | | | ✓ | ✓ | |
-| **Spatial column split** | | | | ✓ | ✓ | | | ✓ | |
-| **Sequential multi-model** | | | | | | | ✓ | | |
-| **Concurrent multi-tenancy** | | | | | | | | ✓ | |
-| **Overlay / visualization** | | | ✓ | ✓ | ✓ | | | | |
-| **Zero-copy / HW tensor** | | ✓ | | ✓ | | ✓ | | | |
-| **Mixed precision** | | ✓ | | ✓ | | | | | |
-| **CPU partition** | | ✓ | | | | | | | |
-| **Async inference API** | | | | | | | | | ✓ |
+| Feature | `ml_ort` | `ml_vart` | `x_plus_ml_ort` | `x_plus_ml_vart` | `spatial_mt_ml_ort` | `vart_zerocopy` | `vart_multimodel_seq` | `vart_multi_tenancy` | `vart_infer_async` | `vart_llm` | `vart_vlm` | `vart_llm_server` |
+|---------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **ORT + VitisAI EP** | ✓ | | ✓ | | ✓ | | | | | | | |
+| **VART-ML runner** | | ✓ | | ✓ | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **VART-X I/O pipeline** | | | ✓ | ✓ | ✓ | ✓ | | | | | | |
+| **Infer-only flow** | ✓ | ✓ | | | | | ✓ | ✓ | ✓ | | | |
+| **E2E vision flow** | | | ✓ | ✓ | ✓ | ✓ | | | | | | |
+| **Language-model chat** | | | | | | | | | | ✓ | ✓ | ✓ |
+| **Multi-model (JSON)** | | | ✓ | ✓ | | | ✓ | ✓ | | | ✓ | ✓ |
+| **Temporal sharing** | | | ✓ | ✓ | | | ✓ | ✓ | | | ✓ | |
+| **Spatial column split** | | | | ✓ | ✓ | | | ✓ | | | | |
+| **Sequential multi-model** | | | | | | | ✓ | | | | | |
+| **Concurrent multi-tenancy** | | | | | | | | ✓ | | | | |
+| **Overlay / visualization** | | | ✓ | ✓ | ✓ | | | | | | | |
+| **Zero-copy / HW tensor** | | ✓ | | ✓ | | ✓ | | | | | | |
+| **Mixed precision** | | ✓ | | ✓ | | | | | | | | |
+| **CPU partition** | | ✓ | | | | | | | | | | |
+| **Async inference API** | | | | | | | | | ✓ | | | |
+| **OpenAI-compatible HTTP** | | | | | | | | | | | | ✓ |
 
 #### Feature descriptions
 
@@ -132,6 +149,7 @@ The tables below are the reference overview:
 | **VART-X I/O pipeline** | Decode, preprocess, postprocess, overlay (vision graphs around ORT or VART-ML) |
 | **Infer-only flow** | Precomputed IFM or minimal host path; no full decode → pre → post vision chain in-app |
 | **E2E vision flow** | Image or buffer → preprocess → NPU → postprocess (and optionally overlay) in one application |
+| **Language-model chat** | Text generation with a large language model (LLM) on the NPU. `vart_llm` runs an interactive chat session in the terminal. `vart_vlm` answers a text question, optionally about one still image, using a vision-language model. `vart_llm_server` exposes a model through an OpenAI-compatible HTTP API for other clients. |
 | **Multi-model (JSON)** | Number of models, order, and policies driven by application JSON |
 | **Temporal sharing** | Models take turns on the same NPU columns (time-sharing); one runs, then another |
 | **Spatial column split** | Each model uses a different slice of NPU columns (no overlap), enabling parallel execution |
@@ -142,3 +160,4 @@ The tables below are the reference overview:
 | **Mixed precision** | Compilation option to strategically apply different numerical precisions across model operations. |
 | **CPU partition** | Compiler splits the graph across NPU and CPU. |
 | **Async inference API** | Non-blocking inference API demonstration |
+| **OpenAI-compatible HTTP** | Chat, completion, and message routes served over HTTP in front of the VART LLM runner |

@@ -649,6 +649,12 @@ class VartMultiTenancy {
   size_t get_num_output_tensors() const;
 
   /**
+   * @brief Return the input-side Data Parallelism size (dp_size) reported by the runner.
+   * @details Frames processed by one execute (dp_size); used for throughput reporting. Valid after allocate_tensors().
+   */
+  size_t get_input_batch_size() const { return m_input_batch_size; }
+
+  /**
    * @brief Return tensor metadata (name, shape, size) for input tensors.
    * @param type  HW or CPU tensor view.
    */

@@ -1,0 +1,49 @@
+/* x1x4 reserved memory for x1x4 platforms that have the VCU2 codec: every
+ * x1x4 build except the x1x4 base platform. device-tree.bbappend selects
+ * this file instead of custom_x1x4.dtsi in that case. */
+&{/reserved-memory} {
+
+	/delete-node/ cma_reserved@800000000;
+	/delete-node/ cma_reserved@50000000000;
+	/delete-node/ cma_reserved@60000000000;
+
+	/* 2 GiB at the base of DDR_CH1 for the codec's own allocations --
+	 * firmware image, mailboxes and MCU working memory -- kept out of the
+	 * default pool so they do not compete with capture and compositor
+	 * buffers. Bound to the codec nodes with memory-region by
+	 * vitis_prj/common/update_vcu2_dtsi.py; the codec nodes live in the PL
+	 * overlay, not here, so the binding cannot be written in this fragment.
+	 *
+	 * At the base of the cell, so it is also the base of the window the
+	 * driver derives from this region. Everything the codec must reach --
+	 * including app_bank0 below, which it imports frames from -- then lies
+	 * above it rather than beneath it.
+	 *
+	 * reusable, not no-map: Linux reclaims it for movable pages while the
+	 * codec is idle, and it keeps the driver on the CMA-backed path it
+	 * already uses when no region is bound at all. */
+	vcu2_pool: vcu2_reserved@50000000000 {
+		reg = <0x500 0x00000000 0x00 0x80000000>;
+		compatible = "shared-dma-pool";
+		reusable;
+	};
+
+	/* 8 GiB default pool, immediately above vcu2_pool. The codec imports
+	 * frames from here, so it has to be inside the window
+	 * hw/common/vcu2_ddr_remap.tcl programs into the NMU -- that window spans
+	 * the full 16 GiB behind NoC_LPDDRX4, so every pool in this cell qualifies.
+	 * 6 GiB remains above for ordinary Linux allocations. */
+	app_bank0: buffer@50080000000 {
+		reg = <0x500 0x80000000 0x02 0x00000000>;
+		compatible = "shared-dma-pool";
+		reusable;
+		linux,cma-default;
+	};
+
+};
+
+&{/__symbols__} {
+	/delete-property/ cma_reserved_800000000;
+	/delete-property/ cma_reserved_50000000000;
+	/delete-property/ cma_reserved_60000000000;
+};

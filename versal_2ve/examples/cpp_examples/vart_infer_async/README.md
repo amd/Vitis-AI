@@ -204,7 +204,7 @@ vart_infer_async --model-path /etc/vai/models/resnet50_int8/resnet50_int8.rai --
   * After inputs are copied into each concurrent job slot, the app **starts several inferences at once** (up to the number of parallel slots).
   * It then **repeats**: wait for the **oldest** finished job (**FIFO**), recycle that slot, and start the next inference—so device work and new submissions **overlap**.
   * Finally it **drains** the queue until every job has finished.
-  * On the **sync** benchmark path, the total number of logical frames is **(rows loaded from disk) × `--num-iteration`** (rows loaded are at most **`input_batch_size`**; see [Input](#input)).
+  * On the **sync** benchmark path, **`--num-iteration`** blocking executes run, the same count as async; each execute runs dp_size frames (see [Input](#input)). In the benchmark table the sync row is per-execute latency and the async row is amortized time per execute (overlapped jobs).
   * On the **async** path, **`--num-iteration`** is how many submissions are issued over the **initially staged** buffers.
 
 ### Submissions and completions
@@ -261,7 +261,7 @@ Two command-line flags select the type independently per direction:
 > The default `HW` only applies to boundaries that run fully on the NPU; using
 > `HW` for a CPU-subgraph boundary causes runner creation to fail.
 
-Behaviour:
+Behavior:
 
 - **Field not specified** → defaults to `HW`. This is valid **only** when that boundary is a
   fully-NPU (HW) subgraph.

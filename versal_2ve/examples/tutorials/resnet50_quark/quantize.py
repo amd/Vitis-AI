@@ -2,6 +2,7 @@
 #SPDX-License-Identifier: MIT
 
 import os
+import argparse
 import cv2
 import numpy as np
 import onnx
@@ -74,6 +75,11 @@ from quark.onnx.quantization.config import Config, get_default_config
 from quark.onnx import ModelQuantizer
 from onnxruntime.quantization import QuantType
 
+parser = argparse.ArgumentParser()
+parser.add_argument("--calib_data", type=str, default="calib_data",
+                    help="calibration images directory (PNG or JPG) (default: calib_data)")
+args = parser.parse_args()
+
 quant_config = get_default_config("VINT8")
 quant_config.extra_options["Int32Bias"] = False
 quant_config.enable_npu_cnn = True
@@ -84,7 +90,7 @@ quantizer = ModelQuantizer(quantization_config)
 
 float_model_path = "models/resnet50-v1-12.onnx"
 quantized_model_path = "models/resnet50-v1-12_quantized.onnx"
-calib_data_path = "calib_data"
+calib_data_path = args.calib_data
 model_input_name = get_model_input_name(float_model_path)
 calib_data_reader = ImageDataReader(calib_data_path, model_input_name)
 

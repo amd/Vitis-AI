@@ -110,7 +110,8 @@ struct InferenceConfig {
   uint32_t model_width;
   uint32_t model_height;
   uint32_t batch_size;         ///< Input-side batch size (drives file reader/preprocess/queue sizing)
-  uint32_t output_batch_size;  ///< Output-side batch size (drives OFM tensor pool sizing only)
+  uint32_t output_batch_size;  ///< Output-side batch size (drives OFM tensor pool sizing and, for
+                               ///< asymmetric models, output tensor acquisition count)
   size_t num_in_tensors;
   size_t num_out_tensors;
   std::vector<InferTensorInfo> in_tensors_info;

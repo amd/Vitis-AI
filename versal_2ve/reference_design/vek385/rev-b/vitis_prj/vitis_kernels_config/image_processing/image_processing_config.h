@@ -127,4 +127,8 @@
 #define INPUT_INTERFACE		AXIMM_INTERFACE
 #define	OUTPUT_INTERFACE	AXIMM_INTERFACE
 
+/* Written into image_processing.cfg [mem-bank] for image-processing apps. */
+#define IMGPROC_IN_MEM_BANK         3
+#define IMGPROC_OUT_MEM_BANK        3
+
 #endif // _IMAGE_PROCESSING_CONFIG_H_

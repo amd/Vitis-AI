@@ -21,6 +21,11 @@ Unless required by applicable law or agreed to in writing, software distributed 
 - **`vart_multimodel_seq`** – A VART-based multi-model sequential runner for temporal model execution.
 - **`vart_multi_tenancy`** – A VART multi-tenancy sample for concurrent model execution scenarios.
 - **`vart_infer_async`**: A VART-based async runner for non-blocking VART inference API demonstration.
+- **`vart_llm`** – Lets you chat with an LLM in the terminal.
+- **`vart_vlm`** – Answers a question about a still image, or a text-only question. The answer is printed with its stop reason and timings. Use `--stream` to print it token by token.
+- **`vart_llm_server`** – Serves an LLM through an OpenAI-compatible HTTP API, for clients such as the OpenAI Python SDK, curl, or Open WebUI. It returns JSON replies, or server-sent events when `stream` is true. It uses the same model files as `vart_llm`, and keeps one model loaded at a time.
+
+> **Note:** The LLM and VLM applications (`vart_llm`, `vart_llm_server`, and `vart_vlm`) are supported only on the VEK385 Rev-B board.
 
 See `../README.md` under the **examples** tree for the **Application profiles (summary)** tables (tutorials and C++ apps).
 
@@ -93,5 +98,9 @@ Commands, JSON paths, and data locations for each app are documented in that app
 - **decode -> preprocess -> infer -> postprocess, Zero-copy:** [vart_zerocopy](vart_zerocopy/README.md).
 
 - **Other VART-ML patterns (async runner, multi-model, spatial/temporal):** [vart_infer_async](vart_infer_async/README.md), [vart_multimodel_seq](vart_multimodel_seq/README.md), and [vart_multi_tenancy](vart_multi_tenancy/README.md).
+
+- **Text generation:** [vart_llm](vart_llm/README.md). For the same models over HTTP, see [vart_llm_server](vart_llm_server/README.md).
+
+- **Vision-language questions:** [vart_vlm](vart_vlm/README.md).
 
 - **Full decode -> preprocess -> infer -> postprocess -> overlay image or video pipelines:** [x_plus_ml_vart](x_plus_ml_vart/README.md), [x_plus_ml_ort](x_plus_ml_ort/README.md), and [spatial_mt_ml_ort](spatial_mt_ml_ort/README.md).

@@ -17,10 +17,11 @@ JOBS ?= $(shell nproc)
 FMC_CARD ?= 96716A
 NPU_FW ?= 0
 MIPI ?= 0
+DDR_LAYOUT ?= x1x4
 
-# NPU_FW is not supported for this release.
-ifeq ($(NPU_FW),1)
-$(error NPU_FW=1 is not supported for this release. Exiting.)
+# Rev-B supports only DDR_LAYOUT=x1x4 (mirrors scripts/build_cfg_env.sh).
+ifneq ($(DDR_LAYOUT),x1x4)
+$(error build.cfg DDR_LAYOUT='$(DDR_LAYOUT)' is invalid (only 'x1x4' is supported))
 endif
 
 VIV_DESIGN = example_design
@@ -34,6 +35,7 @@ BOARD_DTSI       = versal2-vek385-revb
 export FMC_CARD
 export NPU_FW
 export MIPI
+export DDR_LAYOUT
 
 .PHONY: help
 help:
@@ -43,11 +45,15 @@ help:
 	@echo '    Generate xsa files (skipped if both already exist)'
 	@echo '    FMC_CARD is read from rev-b/build.cfg (authoritative) and selects'
 	@echo '    the FMC daughter card pinout:'
-	@echo '      96716A - Xylon FMC-12 logiFMC-96716A (MIPI2 + MIPI3) [default]'
+	@echo '      96716A - Xylon FMC-12 logiFMC-96716A [default]: 6 cameras'
+	@echo '               (MIPI1 + MIPI3 + MIPI5)'
 	@echo '      9296A  - logiFMC-9296A (MIPI2 + MIPI6)'
 	@echo ''
 	@echo '  make sdt'
 	@echo '    Run sdtgen to produce system device tree from xsa'
+	@echo ''
+	@echo '  VCU2 (video codec), encoder + decoder, has no build.cfg switch. It is in'
+	@echo '  every build except the x1x4 base platform (DDR_LAYOUT=x1x4, MIPI=0).'
 	@echo ''
 
 .PHONY: all

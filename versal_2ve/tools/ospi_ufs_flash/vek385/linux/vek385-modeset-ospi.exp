@@ -1,0 +1,483 @@
+#!/usr/bin/expect -f
+#
+# vek385-modeset-ospi.exp -- Leave Image Recovery and start OSPI + UFS boot
+#
+# VEK385-only. After UFS is programmed (vek385-flash-ufs.sh), Image Recovery
+# is still selected: BOOT_MODE_USER Use_Alt+OSPI and PMC_MULTI_BOOT 0x1C.
+# This script keeps OSPI (0xf1260200 = 0x8100), clears MultiBoot
+# (0xf1110004 = 0x0) so PLM loads OSPI from offset 0, then
+# PMC rst. It does not open serial (screen may already be attached).
+# Attach serial before this script so you can watch the reset.
+# Exit 0 means PMC rst was issued, not that Linux is up.
+#
+# Do not use this on VEK385. Do not power cycle before this script.
+#
+# Usage:
+#   ./vek385-modeset-ospi.exp --vivado-dir <path> [options]
+#
+
+# ---------------------------------------------------------------------------
+# Defaults -- VEK385 only
+# ---------------------------------------------------------------------------
+set vivado_dir ""
+set serial_port ""
+set xsdb_port "3121"
+set target_filter "*xc2ve3858*"
+
+set timestamp [clock format [clock seconds] -format "%Y%m%d_%H%M%S"]
+set log_path "[pwd]/vek385-modeset-ospi_${timestamp}.log"
+set dry_run false
+set force_rst false
+
+set xsdb_id -1
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+proc usage {{code 0}} {
+    puts "Usage: vek385-modeset-ospi.exp --vivado-dir <path> \[options\]"
+    puts ""
+    puts "Leave Image Recovery and start OSPI + UFS boot on VEK385 (xc2ve3858)."
+    puts "Writes BOOT_MODE_USER 0x8100 and PMC_MULTI_BOOT 0x0, then PMC rst."
+    puts "Does not open serial (attach screen before running this script)."
+    puts "Exit 0 means PMC rst was issued, not that Linux logged in."
+    puts ""
+    puts "Required:"
+    puts "  --vivado-dir <path>    Vivado installation directory"
+    puts "                         (or set VIVADO_INSTALL_DIR env var)"
+    puts ""
+    puts "Options:"
+    puts "  --serial-port <dev>    Serial port for the screen hint (default: auto-detect)"
+    puts "  --xsdb-port <port>     XSDB port number (default: 3121)"
+    puts "  --force                PMC rst even if MultiBoot is already 0x2B8/0x2B0"
+    puts "  --log-file <path>      Log file path (default: ./vek385-modeset-ospi_<timestamp>.log)"
+    puts "  --dry-run              Validate paths and settings without touching hardware"
+    puts "  --help                 Show this help message"
+    puts ""
+    puts "Exit codes:"
+    puts "  0    PMC rst issued"
+    puts "  1    Failed"
+    puts "  130  Interrupted (SIGINT)"
+    puts "  143  Terminated (SIGTERM)"
+    exit $code
+}
+
+for {set i 0} {$i < $argc} {incr i} {
+    set arg [lindex $argv $i]
+    switch -- $arg {
+        "--vivado-dir" {
+            incr i
+            set vivado_dir [lindex $argv $i]
+        }
+        "--serial-port" {
+            incr i
+            set serial_port [lindex $argv $i]
+        }
+        "--xsdb-port" {
+            incr i
+            set xsdb_port [lindex $argv $i]
+        }
+        "--log-file" {
+            incr i
+            set log_path [lindex $argv $i]
+        }
+        "--dry-run" {
+            set dry_run true
+        }
+        "--force" {
+            set force_rst true
+        }
+        "--help" {
+            usage
+        }
+        default {
+            puts "ERROR: Unknown option: $arg"
+            usage 1
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+proc step {msg} {
+    puts ""
+    puts "========================================================================"
+    puts "  $msg"
+    puts "========================================================================"
+}
+
+proc info_msg {msg} {
+    puts "  \[INFO\]  $msg"
+}
+
+proc error_exit {msg} {
+    global log_path
+    puts ""
+    puts "  \[ERROR\] $msg"
+    if {$log_path ne "" && [file exists $log_path]} {
+        puts "           Log: $log_path"
+    }
+    puts ""
+    cleanup
+    exit 1
+}
+
+proc log_write {msg} {
+    global log_path
+    set fd [open $log_path a]
+    puts $fd $msg
+    close $fd
+}
+
+proc close_xsdb_no_reset {} {
+    global xsdb_id
+    if {$xsdb_id != -1} {
+        catch {
+            set ::spawn_id $xsdb_id
+            send "exit\r"
+            expect {
+                -timeout 5 eof {}
+                timeout {}
+            }
+        }
+        catch { close -i $xsdb_id }
+        catch { wait -i $xsdb_id }
+        set xsdb_id -1
+        log_write "--- XSDB: exit (no reset)"
+    }
+}
+
+# Close xsdb only. Do not issue another reset (PMC rst already started OSPI boot).
+proc cleanup {} {
+    global xsdb_id log_path
+
+    log_user 1
+
+    if {$xsdb_id != -1} {
+        catch {
+            set ::spawn_id $xsdb_id
+            send "exit\r"
+            expect {
+                -timeout 5 eof {}
+                timeout {}
+            }
+        }
+        catch { close -i $xsdb_id }
+        catch { wait -i $xsdb_id }
+        set xsdb_id -1
+    }
+
+    catch { log_file }
+    catch { exec sed -i -e {s/\r//g} -e {s/\x1b\[[0-9;]*[a-zA-Z]//g} -e {s/\x08//g} $log_path }
+}
+
+trap {
+    puts ""
+    puts "  Interrupted."
+    cleanup
+    exit 130
+} SIGINT
+
+trap {
+    puts "  Terminated."
+    cleanup
+    exit 143
+} SIGTERM
+
+# ---------------------------------------------------------------------------
+# Validate required arguments
+# ---------------------------------------------------------------------------
+if {$vivado_dir eq ""} {
+    if {[info exists ::env(VIVADO_INSTALL_DIR)]} {
+        set vivado_dir $::env(VIVADO_INSTALL_DIR)
+    } else {
+        puts "ERROR: Vivado installation directory is required."
+        puts "       Use --vivado-dir <path> or set VIVADO_INSTALL_DIR env var."
+        puts ""
+        usage 1
+    }
+}
+
+set vivado_dir [file normalize $vivado_dir]
+
+set settings_sh "$vivado_dir/Vitis/settings64.sh"
+if {![file exists $settings_sh]} {
+    set settings_sh "$vivado_dir/settings64.sh"
+    if {![file exists $settings_sh]} {
+        puts "ERROR: Cannot find settings64.sh in $vivado_dir"
+        puts "       Checked: $vivado_dir/Vitis/settings64.sh"
+        puts "       Checked: $vivado_dir/settings64.sh"
+        exit 1
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Auto-detect serial port (VEK385) -- for the screen hint; not opened
+# ---------------------------------------------------------------------------
+proc detect_vek385_serial_port {} {
+    set all_ports {}
+    set vek385_named {}
+    set ftdi_iface01 {}
+
+    foreach dev [lsort [glob -nocomplain /dev/ttyUSB*]] {
+        set model ""
+        set iface_num ""
+        set vendor ""
+        catch {
+            set udev_out [exec udevadm info -q property --name=$dev 2>/dev/null]
+            foreach line [split $udev_out "\n"] {
+                if {[regexp {^ID_MODEL=(.+)} $line -> val]} {
+                    set model $val
+                }
+                if {[regexp {^ID_USB_INTERFACE_NUM=(.+)} $line -> val]} {
+                    set iface_num $val
+                }
+                if {[regexp {^ID_VENDOR_ID=(.+)} $line -> val]} {
+                    set vendor $val
+                }
+                if {$vendor eq "" && [regexp {^ID_USB_VENDOR_ID=(.+)} $line -> val]} {
+                    set vendor $val
+                }
+            }
+        }
+        lappend all_ports [list $dev $model $iface_num $vendor]
+
+        if {$iface_num eq "01" && (
+                [string match -nocase "*2VE3588*" $model] ||
+                [string match -nocase "*VEK385*" $model] ||
+                [string match -nocase "*RAVE-2*" $model])} {
+            lappend vek385_named $dev
+        }
+        if {[string equal -nocase $vendor "0403"] && $iface_num eq "01"} {
+            lappend ftdi_iface01 $dev
+        }
+    }
+
+    if {[llength $vek385_named] > 1} {
+        puts "ERROR: Multiple VEK385 serial ports detected:"
+        foreach d $vek385_named { puts "         $d" }
+        puts "       Use --serial-port <dev>."
+        exit 1
+    }
+    if {[llength $vek385_named] == 1} {
+        return [lindex $vek385_named 0]
+    }
+    if {[llength $ftdi_iface01] == 1} {
+        return [lindex $ftdi_iface01 0]
+    }
+
+    if {[llength $all_ports] > 0} {
+        puts "  USB serial devices found (no unique VEK385 console detected):"
+        foreach p $all_ports {
+            puts "    [lindex $p 0]  model=[lindex $p 1]  iface=[lindex $p 2]  vendor=[lindex $p 3]"
+        }
+    }
+    return ""
+}
+
+if {$serial_port eq ""} {
+    set serial_port [detect_vek385_serial_port]
+    if {$serial_port eq ""} {
+        puts "ERROR: Cannot auto-detect serial port."
+        puts "       Available /dev/ttyUSB* devices:"
+        foreach d [lsort [glob -nocomplain /dev/ttyUSB*]] {
+            puts "         $d"
+        }
+        puts "       Use --serial-port <dev>."
+        exit 1
+    }
+    info_msg "Serial port: $serial_port"
+}
+
+if {![file exists $serial_port]} {
+    puts "ERROR: Serial port $serial_port not found."
+    puts "       Check USB connection and use --serial-port if needed."
+    exit 1
+}
+
+puts ""
+puts "========================================================================"
+puts "  VEK385 OSPI + UFS boot (modeset)"
+puts "  xc2ve3858"
+puts "========================================================================"
+puts ""
+puts "  Vivado:       $vivado_dir"
+puts "  Serial port:  $serial_port"
+puts "  Log file:     $log_path"
+if {$dry_run} {
+    puts "  Mode:         DRY RUN"
+}
+
+if {$dry_run} {
+    puts ""
+    puts "  Paths look valid. Re-run without --dry-run to issue PMC rst."
+    puts ""
+    exit 0
+}
+
+log_file -noappend $log_path
+log_user 1
+
+# ---------------------------------------------------------------------------
+# XSDB command helper with error checking
+# ---------------------------------------------------------------------------
+proc xsdb_cmd {cmd {timeout_val 30}} {
+    global xsdb_id
+    set ::spawn_id $xsdb_id
+
+    set ::timeout 0
+    expect {
+        -re ".+" { exp_continue }
+        timeout {}
+        eof {
+            error_exit "XSDB ended before: $cmd"
+        }
+    }
+
+    send -- "$cmd\r"
+
+    set echo_re [regsub -all {[][*+?{}()|.^$\\]} $cmd {\\&}]
+    set ::timeout $timeout_val
+    expect {
+        -re "$echo_re\[\r\n]+" {}
+        timeout {
+            error_exit "Timed out waiting for XSDB to echo: $cmd"
+        }
+        eof {
+            error_exit "XSDB ended during: $cmd"
+        }
+    }
+
+    set response ""
+    expect {
+        -re "(.*)xsdb%" {
+            set response $expect_out(1,string)
+        }
+        timeout {
+            error_exit "Timed out on XSDB command: $cmd"
+        }
+        eof {
+            error_exit "XSDB ended during: $cmd"
+        }
+    }
+
+    if {[regexp -line -nocase {^\s*error:?\s+(.+)} $response -> errmsg]} {
+        error_exit "XSDB error on '$cmd': [string trim $errmsg]"
+    }
+    if {[regexp -nocase {no targets found} $response]} {
+        error_exit "No JTAG target found. Check that the board is powered and USB/JTAG is connected."
+    }
+    if {[regexp -nocase {cannot\s+connect|connection refused} $response]} {
+        error_exit "Cannot connect to hw_server. Close other xsdb/zboard sessions, then rerun."
+    }
+    if {[regexp -nocase {invalid target} $response]} {
+        error_exit "XSDB has no JTAG target. Check USB/JTAG, then rerun."
+    }
+    if {[regexp -line -nocase {^\s*Memory (read|write) error} $response] ||
+        [regexp -line -nocase {^\s*AHB AP transaction} $response]} {
+        error_exit "JTAG memory access failed.\n           Power-cycle the board, wait for serial activity, then rerun."
+    }
+
+    set trimmed [string trim $response]
+    if {$trimmed ne ""} {
+        log_write "--- XSDB: $cmd\n$trimmed"
+    } else {
+        log_write "--- XSDB: $cmd"
+    }
+
+    return $response
+}
+
+# ---------------------------------------------------------------------------
+# Connecting
+# ---------------------------------------------------------------------------
+step "Connecting"
+
+catch { log_file }
+
+spawn bash -c "export COLUMNS=120 LINES=40 TERM=xterm; stty cols 120 rows 40 2>/dev/null; source \"$settings_sh\" && xsdb"
+set xsdb_id $spawn_id
+
+set timeout 30
+expect {
+    "xsdb%" {
+        info_msg "XSDB started."
+    }
+    timeout {
+        error_exit "Timed out waiting for XSDB. Check the Vivado install."
+    }
+    eof {
+        error_exit "XSDB exited. Check the Vivado install."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# OSPI + MultiBoot 0 + PMC rst
+# ---------------------------------------------------------------------------
+step "Booting OSPI"
+
+xsdb_cmd "connect" 60
+info_msg "Connected to hw_server."
+xsdb_cmd "set port $xsdb_port"
+xsdb_cmd "target -set -filter {name =~ \"$target_filter\"}"
+
+set mrd_mb_before [xsdb_cmd "mrd 0xf1110004"]
+set mb_hex ""
+regexp -nocase {F1110004:\s*([0-9A-Fa-f]+)} $mrd_mb_before -> mb_hex
+set mb_val -1
+if {$mb_hex ne ""} {
+    scan $mb_hex %x mb_val
+}
+set mb_low [string tolower $mb_hex]
+if {!$force_rst && ($mb_low eq "000002b8" || $mb_low eq "000002b0")} {
+    error_exit "Board already looks like OSPI + UFS boot (PMC_MULTI_BOOT 0x$mb_hex).\n           Pass --force to reset anyway."
+}
+
+puts ""
+puts "  Attach serial now and leave it running:"
+puts "    screen $serial_port 115200"
+puts "  DO NOT stop autoboot."
+puts ""
+
+info_msg "Setting OSPI boot + MultiBoot 0x0"
+xsdb_cmd "mwr 0xf1260200 0x8100"
+set mrd_boot [xsdb_cmd "mrd 0xf1260200"]
+set boot_user -1
+set boot_user_hex ""
+regexp -nocase {F1260200:\s*([0-9A-Fa-f]+)} $mrd_boot -> boot_user_hex
+if {$boot_user_hex ne ""} {
+    scan $boot_user_hex %x boot_user
+}
+set use_alt [expr {($boot_user & 0x100) != 0}]
+set mode_hi [expr {($boot_user >> 12) & 0xF}]
+set mode_lo [expr {$boot_user & 0xF}]
+if {!$use_alt || $mode_hi != 8 || ($mode_lo != 0 && $mode_lo != 8)} {
+    error_exit "Could not set OSPI boot mode.\n           Rerun this script; do not power cycle."
+}
+
+xsdb_cmd "after 2000" 15
+xsdb_cmd "mwr 0xf1110004 0x0"
+set mrd_mb [xsdb_cmd "mrd 0xf1110004"]
+if {![regexp -nocase {F1110004:\s*00000000} $mrd_mb]} {
+    error_exit "Could not clear MultiBoot to 0x0.\n           Rerun this script; do not power cycle."
+}
+
+xsdb_cmd "after 2000" 15
+xsdb_cmd "target -set -filter {name == \"PMC\"}"
+xsdb_cmd "after 2000" 15
+xsdb_cmd "rst" 60
+
+close_xsdb_no_reset
+catch { log_file }
+catch { exec sed -i -e {s/\r//g} -e {s/\x1b\[[0-9;]*[a-zA-Z]//g} -e {s/\x08//g} $log_path }
+
+step "OSPI boot issued"
+puts "  Log: $log_path"
+puts ""
+puts "  PMC rst issued (exit 0 means rst was issued, not that Linux is up)."
+puts "  Serial: screen $serial_port 115200"
+puts "  DO NOT stop autoboot."
+puts ""
+
+exit 0

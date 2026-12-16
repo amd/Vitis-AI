@@ -15,6 +15,9 @@ For **installation** and **board bringup** instructions, see the [Vitis AI docum
 
 ## Contents
 
-This folder contains helper scripts (`host_setup`, `ospi_sd_flash/`, and related utilities). Refer to the documentation portal above for when and how to use them.
+This folder contains helper scripts (`host_setup`, `ospi_sd_flash/`, `ospi_ufs_flash/`, and related utilities). Refer to the documentation portal above for when and how to use them.
 
+- `ll_sensor_config/` — VEK385 camera platform build (`ll_sensor_config.sh`, `README.md`, `scripts/`, `templates/`, `temporary/`)
 - `ospi_sd_flash/` — VEK385 OSPI and SD card flash (`vek385-flash-ospi.exp`, `vek385-flash-sdcard.sh`)
+- `ospi_ufs_flash/vek385/linux/` — VEK385 chain: `vek385-flash-ospi.exp` → `vek385-boot-recovery.exp` → `vek385-flash-ufs.sh` (`ufsconfig_256gb`) → `vek385-modeset-ospi.exp` (docs in `ospi_ufs_flash/vek385/linux/docs/`)
+- `v2v_build_flow` - Vitis to Vivado flow is a VEK385 utility that creates and exports VMA to Vivado tool and generate the boot artifacts.

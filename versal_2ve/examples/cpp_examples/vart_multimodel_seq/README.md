@@ -266,7 +266,7 @@ Two optional per-model JSON fields select the view independently per direction:
 | `input-tensor-type`  | String | `HW`    | `CPU` / `HW` | View used for the model's input tensors.  |
 | `output-tensor-type` | String | `HW`    | `CPU` / `HW` | View used for the model's output tensors. |
 
-Behaviour:
+Behavior:
 
 - **Field not specified** → defaults to `HW` (fully backward compatible).
 - **`CPU` / `HW`** (case-insensitive) → used as given.
@@ -349,7 +349,7 @@ the same physical columns without wasting hardware on idle column reservations.
 
 The diagram below illustrates temporal sharing. During **time slot t1**,
 Model A occupies columns 0–3 (shown in green) while all other columns remain
-idle (grey). When Model A finishes, the NPU swaps to **time slot t2** and
+idle (gray). When Model A finishes, the NPU swaps to **time slot t2** and
 Model B takes over the **same** columns 0–3 (shown in purple). The dashed
 line between the two time slots highlights that both models target identical
 columns.
@@ -402,7 +402,7 @@ column footprint (e.g. 1x4x4) by setting `dp_size = 1` and `tp_size = 1` in the
 
 The diagram below illustrates spatial sharing. Model A occupies columns 0–3
 (green) while Model B occupies columns 4–7 (blue). The remaining columns
-(8–35) are unused and shown in grey. Each model runs on its own dedicated
+(8–35) are unused and shown in gray. Each model runs on its own dedicated
 column slice.
 
 <p align="center">
@@ -498,7 +498,7 @@ The diagram below illustrates the combined mode. Columns 0–3 are shared
 temporally by Model A (green) and Model B (purple) — they take turns on the
 same hardware. Columns 4–7 are exclusively owned by Model C (blue), which
 runs in parallel on dedicated hardware. The remaining columns are unused
-(grey).
+(gray).
 
 <p align="center">
   <img src="images/temporal_spatial_sharing.svg" alt="Combined Spatial + Temporal Sharing diagram" width="90%"/>
@@ -565,25 +565,25 @@ columns 0–3:
 
 ```
 AIE Partitions
-  Total NPU Memory Usage: N/A
+  Total Memory Usage: N/A
   Partition Index   : 0
     Columns: [0, 1, 2, 3]
     HW Contexts:
-      |PID                 |Ctx ID     |Submissions |Migrations  |Frame Evts |Err  |Priority |
-      |Process Name        |Status     |Completions |Suspensions |Layer Evts |     |GOPS     |
-      |NPU Memory Usage    |Instr BO   |            |            |           |     |FPS      |
-      |                    |           |            |            |           |     |Latency  |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1196                |1          |98          |0           |0          |0    |Normal   |
-      |N/A                 |Idle       |97          |0           |0          |     |1        |
-      |66 MB               |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1196                |2          |120         |0           |0          |0    |Normal   |
-      |N/A                 |Idle       |119         |0           |0          |     |1        |
-      |66 MB               |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
+      |PID                 |Ctx ID     |Submissions |Migrations  |Err  |Priority |
+      |Process Name        |Status     |Completions |Suspensions |     |GOPS     |
+      |Memory Usage        |Instr BO   |            |            |     |FPS      |
+      |                    |           |            |            |     |Latency  |
+      |====================|===========|============|============|=====|=========|
+      |1196                |1          |98          |0           |0    |Normal   |
+      |N/A                 |Idle       |97          |0           |     |1        |
+      |66 MB               |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
+      |1196                |2          |120         |0           |0    |Normal   |
+      |N/A                 |Idle       |119         |0           |     |1        |
+      |66 MB               |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
 ```
 
 #### Spatial sharing
@@ -593,32 +593,32 @@ set. The two partitions run in parallel on separate hardware.
 
 ```
 AIE Partitions
-  Total NPU Memory Usage: N/A
+  Total Memory Usage: N/A
   Partition Index   : 0
     Columns: [0, 1, 2, 3]
     HW Contexts:
-      |PID                 |Ctx ID     |Submissions |Migrations  |Frame Evts |Err  |Priority |
-      |Process Name        |Status     |Completions |Suspensions |Layer Evts |     |GOPS     |
-      |NPU Memory Usage    |Instr BO   |            |            |           |     |FPS      |
-      |                    |           |            |            |           |     |Latency  |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1179                |1          |870         |0           |0          |0    |Realtime |
-      |N/A                 |Idle       |869         |0           |0          |     |1        |
-      |66 MB               |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
+      |PID                 |Ctx ID     |Submissions |Migrations  |Err  |Priority |
+      |Process Name        |Status     |Completions |Suspensions |     |GOPS     |
+      |Memory Usage        |Instr BO   |            |            |     |FPS      |
+      |                    |           |            |            |     |Latency  |
+      |====================|===========|============|============|=====|=========|
+      |1179                |1          |870         |0           |0    |Realtime |
+      |N/A                 |Idle       |869         |0           |     |1        |
+      |66 MB               |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
   Partition Index   : 1
     Columns: [4, 5, 6, 7]
     HW Contexts:
-      |PID                 |Ctx ID     |Submissions |Migrations  |Frame Evts |Err  |Priority |
-      |Process Name        |Status     |Completions |Suspensions |Layer Evts |     |GOPS     |
-      |NPU Memory Usage    |Instr BO   |            |            |           |     |FPS      |
-      |                    |           |            |            |           |     |Latency  |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1179                |2          |1000        |0           |0          |0    |Realtime |
-      |N/A                 |Active     |1000        |0           |0          |     |1        |
-      |66 MB               |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
+      |PID                 |Ctx ID     |Submissions |Migrations  |Err  |Priority |
+      |Process Name        |Status     |Completions |Suspensions |     |GOPS     |
+      |Memory Usage        |Instr BO   |            |            |     |FPS      |
+      |                    |           |            |            |     |Latency  |
+      |====================|===========|============|============|=====|=========|
+      |1179                |2          |1000        |0           |0    |Realtime |
+      |N/A                 |Active     |1000        |0           |     |1        |
+      |66 MB               |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
 ```
 
 #### Combined spatial + temporal sharing
@@ -629,38 +629,38 @@ has a single HW Context running exclusively.
 
 ```
 AIE Partitions
-  Total NPU Memory Usage: N/A
+  Total Memory Usage: N/A
   Partition Index   : 0
     Columns: [0, 1, 2, 3]
     HW Contexts:
-      |PID                 |Ctx ID     |Submissions |Migrations  |Frame Evts |Err  |Priority |
-      |Process Name        |Status     |Completions |Suspensions |Layer Evts |     |GOPS     |
-      |NPU Memory Usage    |Instr BO   |            |            |           |     |FPS      |
-      |                    |           |            |            |           |     |Latency  |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1213                |1          |39          |0           |0          |0    |Normal   |
-      |N/A                 |Idle       |38          |0           |0          |     |1        |
-      |106 MB              |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1213                |2          |40          |0           |0          |0    |Normal   |
-      |N/A                 |Idle       |39          |0           |0          |     |1        |
-      |106 MB              |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
+      |PID                 |Ctx ID     |Submissions |Migrations  |Err  |Priority |
+      |Process Name        |Status     |Completions |Suspensions |     |GOPS     |
+      |Memory Usage        |Instr BO   |            |            |     |FPS      |
+      |                    |           |            |            |     |Latency  |
+      |====================|===========|============|============|=====|=========|
+      |1213                |1          |39          |0           |0    |Normal   |
+      |N/A                 |Idle       |38          |0           |     |1        |
+      |106 MB              |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
+      |1213                |2          |40          |0           |0    |Normal   |
+      |N/A                 |Idle       |39          |0           |     |1        |
+      |106 MB              |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
   Partition Index   : 1
     Columns: [4, 5, 6, 7]
     HW Contexts:
-      |PID                 |Ctx ID     |Submissions |Migrations  |Frame Evts |Err  |Priority |
-      |Process Name        |Status     |Completions |Suspensions |Layer Evts |     |GOPS     |
-      |NPU Memory Usage    |Instr BO   |            |            |           |     |FPS      |
-      |                    |           |            |            |           |     |Latency  |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
-      |1213                |3          |46          |0           |0          |0    |Realtime |
-      |N/A                 |Idle       |45          |0           |0          |     |1        |
-      |106 MB              |N/A        |            |            |           |     |1        |
-      |                    |           |            |            |           |     |2000     |
-      |--------------------|-----------|------------|------------|-----------|-----|---------|
+      |PID                 |Ctx ID     |Submissions |Migrations  |Err  |Priority |
+      |Process Name        |Status     |Completions |Suspensions |     |GOPS     |
+      |Memory Usage        |Instr BO   |            |            |     |FPS      |
+      |                    |           |            |            |     |Latency  |
+      |====================|===========|============|============|=====|=========|
+      |1213                |3          |46          |0           |0    |Realtime |
+      |N/A                 |Idle       |45          |0           |     |1        |
+      |106 MB              |N/A        |            |            |     |1        |
+      |                    |           |            |            |     |2000     |
+      |--------------------|-----------|------------|------------|-----|---------|
 ```
 
 
@@ -702,7 +702,7 @@ AIE Partitions
 
 The application runs in four phases, all in a single thread:
 
-**Phase 1 — Initialise & Validate** (`init_and_validate_models`):
+**Phase 1 — Initialize & Validate** (`init_and_validate_models`):
 1. Parse CLI arguments and load the JSON config.
 2. Validate NPU column assignments and sharing constraints.
 3. For each model: create the VART runner, fetch tensor metadata.

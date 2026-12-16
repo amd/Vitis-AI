@@ -192,7 +192,7 @@ Per-tensor overrides are also supported via:
 
 where `<tensor_name>` must match the runner-reported tensor name from `--get-model-info`.
 
-Behaviour:
+Behavior:
 
 - **Field not specified** → defaults to global (fully backward compatible).
 - **`CPU` / `HW`** (case-sensitive, uppercase) → used as given.
@@ -265,13 +265,13 @@ Input batch size  : 1
 Output batch size : 1
   Inputs (1):
     [0] input
-         cpu: shape=[1,3,224,224]  dtype=fp32  memory_layout=NCHW  size=602112B
-         hw : shape=[224,1,224,1,4]  dtype=int8  memory_layout=HCWNC4  size=200704B  quant{scale=0.03125, zero_point=0, rounding_mode=ROUND_TO_NEAREST_EVEN}
+         cpu: shape=[1,3,224,224]  dtype=fp32  memory_layout=NCHW  size=150528  size_in_bytes=602112  allocation_size_in_bytes=602112  strides=[150528,50176,224,1]
+         hw : shape=[224,1,224,1,4]  dtype=int8  memory_layout=HCWNC4  size=200704  size_in_bytes=200704  allocation_size_in_bytes=200704  strides=[896,896,4,4,1]  quant{scale=0.03125, zero_point=0, rounding_mode=ROUND_TO_NEAREST_EVEN}
 
   Outputs (1):
     [0] output
-         cpu: shape=[1,1000]  dtype=fp32  memory_layout=GENERIC(memory_layout_order=[0,1])  size=4000B
-         hw : shape=[1,1000]  dtype=int8  memory_layout=GENERIC(memory_layout_order=[0,1])  size=1000B  quant{scale=0.25, zero_point=0, rounding_mode=ROUND_TO_NEAREST_EVEN}
+         cpu: shape=[1,1000]  dtype=fp32  memory_layout=GENERIC(memory_layout_order=[0,1])  size=1000  size_in_bytes=4000  allocation_size_in_bytes=4000  strides=[1000,1]
+         hw : shape=[1,1000]  dtype=int8  memory_layout=GENERIC(memory_layout_order=[0,1])  size=1000  size_in_bytes=1000  allocation_size_in_bytes=1000  strides=[1000,1]  quant{scale=0.25, zero_point=0, rounding_mode=ROUND_TO_NEAREST_EVEN}
 
 Model info written to: /work/resnet50_int8_info.json
 ```
@@ -297,7 +297,10 @@ Example (same model as above):
                 ],
                 "memory_layout": "NCHW",
                 "dtype": "fp32",
-                "size_in_bytes": "602112"
+                "size": "150528",
+                "size_in_bytes": "602112",
+                "allocation_size_in_bytes": "602112",
+                "strides": ["150528", "50176", "224", "1"]
             },
             "hw": {
                 "shape": [
@@ -309,7 +312,10 @@ Example (same model as above):
                 ],
                 "memory_layout": "HCWNC4",
                 "dtype": "int8",
+                "size": "200704",
                 "size_in_bytes": "200704",
+                "allocation_size_in_bytes": "200704",
+                "strides": ["896", "896", "4", "4", "1"],
                 "quantization": {
                     "scale": "0.03125",
                     "zero_point": "0",
@@ -329,7 +335,10 @@ Example (same model as above):
                 "memory_layout": "GENERIC",
                 "memory_layout_order": ["0", "1"],
                 "dtype": "fp32",
-                "size_in_bytes": "4000"
+                "size": "1000",
+                "size_in_bytes": "4000",
+                "allocation_size_in_bytes": "4000",
+                "strides": ["1000", "1"]
             },
             "hw": {
                 "shape": [
@@ -339,7 +348,10 @@ Example (same model as above):
                 "memory_layout": "GENERIC",
                 "memory_layout_order": ["0", "1"],
                 "dtype": "int8",
+                "size": "1000",
                 "size_in_bytes": "1000",
+                "allocation_size_in_bytes": "1000",
+                "strides": ["1000", "1"],
                 "quantization": {
                     "scale": "0.25",
                     "zero_point": "0",
@@ -366,7 +378,10 @@ Field reference (the `<view>` prefix below stands for either `cpu` or `hw`; CPU 
 | `<view>.memory_layout`         | string           | Memory layout (`NCHW`, `NHWC`, `HCWNC4`, ..., `GENERIC`).                                                                                                |
 | `<view>.memory_layout_order`   | array of int     | Dimension permutation for `GENERIC` layouts only. `memory_layout_order[i]` is the source-CPU dimension index that ends up at position `i` in this view's `shape` (e.g. CPU `ABCD` -> `[0, 1, 2, 3]`; HW `ADBC` -> `[0, 3, 1, 2]`). |
 | `<view>.dtype`                 | string           | Element data type (`int8`, `uint8`, `bf16`, `fp16`, `fp32`, `int32`, ...).                                                                                |
-| `<view>.size_in_bytes`         | integer | Per-frame byte size.                                                                                                                                     |
+| `<view>.size`                  | integer          | Per-tensor element count (product of `shape`).                                                                                                            |
+| `<view>.size_in_bytes`         | integer          | Per-tensor logical byte size (`size` x element size), excluding hardware padding.                                                                         |
+| `<view>.allocation_size_in_bytes` | integer       | Per-tensor physical buffer size in bytes, including hardware padding (>= `size_in_bytes`). Applications that allocate their own tensor buffers must size them to this value. |
+| `<view>.strides`               | array of int     | Per-dimension strides, in elements, paired with `shape`.                                                                                                 |
 | `<view>.quantization`          | object           | Per-tensor quantization parameters. Emitted only on views whose `dtype` is an integer type; if both `cpu` and `hw` views are integer they carry identical values.                                                                                                                                                                                                                                                                                                                                          |
 | `<view>.quantization.scale`    | number  | Quantization scale factor.                                                                                                                                |
 | `<view>.quantization.zero_point` | integer | Quantization zero point.                                                                                                                                |

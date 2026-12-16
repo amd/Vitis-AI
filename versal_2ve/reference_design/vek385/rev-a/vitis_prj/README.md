@@ -26,6 +26,10 @@ Building this Vitis application generates:
 
 Both of these kernels are linked with the extensible platform `.xsa`, which produces the **X+ML overlay PDI**.
 
+### image_processing memory banks
+
+The preprocess applications (`vart_zerocopy`, `x_plus_ml_vart`, `x_plus_ml_ort`, `spatial_mt_ml_ort`) read the memory-bank indexes from the `[mem-bank]` section of `image_processing.cfg`. For Rev-A this is `in-mem-bank: 2` and `out-mem-bank: 2`, set by `IMGPROC_IN_MEM_BANK` and `IMGPROC_OUT_MEM_BANK` in `vitis_kernels_config/image_processing/image_processing_config.h`. The build packages the generated `image_processing.cfg` in the overlay, and the board setup copies it to `/run/media/mmcblk0p1/`. If you change the platform or the `sp=image_processing_1.m_axi_mm_video` line in `link/system.cfg`, update both macros to match the new xclbin. See the [Pre-processing PL kernel README](../../../../../vitis_kernels/pl/image_processing/README.md#memory-bank-indexes-mem-bank).
+
 ### Usage
 ```
 make clean

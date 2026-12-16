@@ -38,7 +38,7 @@ x_plus_ml_vart --app-config <config json file> [--input-file <input image file> 
 | ------------------- | -------------- | ------- | ------------------------------------------------------------ |
 | `--app-config`      | Mandatory      |         | Path to configuration JSON file (mandatory).                 |
 | `--input-file`      | Mode-dependent |         | Input image path for preprocess modes; required for CLI broadcast (`preprocess-en` true + shared CLI input), omitted for per-model preprocess, and must not be passed in inference-only mode (see [Input](#input)). |
-| `--runs`            | Optional       | `1`     | Number of iterations to run (optional, default `1`; valid range `[1, 10000]` — see Argument validation). |
+| `--runs`            | Optional       | `1`     | Number of iterations to run (optional, default `1`; must be a positive `uint32_t` integer — see Argument validation). |
 | `--benchmark`       | Optional       | `false` | Report per-stage latencies (preprocess/inference/postprocess/pipeline) and throughput per model instance in a `Performance` table; disables OFM and overlay file writes (optional, default `false`). |
 | `--log-level`       | Optional       | `2`     | Application log level (optional, default `2`). Accepted values: `1` ERROR, `2` WARNING, `3` INFERENCE RESULT, `4` FIXME, `5` INFO, `6` DEBUG. The chosen level and all lower-numbered levels are printed. |
 | `--dim`             | Optional       |         | Resolution `WxH` for raw NV12/BGR when using CLI `--input-file` (mandatory for `.nv12`/`.bgr` in that mode); ignored for JPEG and in per-model preprocess / inference-only modes (with a warning where applicable). |
@@ -48,7 +48,7 @@ x_plus_ml_vart --app-config <config json file> [--input-file <input image file> 
 ### Argument validation
 
 - `--input-file` accepted formats: `.jpg`, `.jpeg`, `.nv12`, `.bgr`. Whether the flag is required, optional, or rejected depends on the mode - see the Input table below for the full matrix. In inference-only mode the per-tensor binary inputs come from `ifms-config` and are bound **by name** to the model's input tensors (each `name` must match a `vart::Runner`-reported input tensor name; see [json_configs/README.md](json_configs/README.md#ifms-config)).
-- `--runs` must be a positive integer in `[1, 10000]`; `0` or values above the cap are rejected at startup.
+- `--runs` must be a positive `uint32_t` integer.
 - `--benchmark` disables OFM and overlay file writes for accurate measurement.
 - `--log-level` prints the chosen level and every level numbered below it (e.g. `5` prints `1`-`5`).
 - `--dim` is mandatory when CLI `--input-file` is `.nv12` or `.bgr`; ignored (with a warning) for JPEG inputs, in per-model preprocess mode, and in inference-only mode.
@@ -168,7 +168,7 @@ x_plus_ml_vart --app-config /etc/vai/x_plus_ml_vart/json_configs/x_plus_ml_vart_
 x_plus_ml_vart --app-config /etc/vai/x_plus_ml_vart/json_configs/x_plus_ml_vart_2models.json --input-file /etc/vai/models/yolox_m_int8/data/detections.jpg --log-level 3
 ```
 
-**Two models, per-model inputs** - same top-level config as above (`x_plus_ml_vart_2models.json`), but `--input-file` is omitted so each model reads the JPEG declared in its own per-model `ifms-config` (ResNet50 reads `classification.jpg`, YOLOX-M reads `detections.jpg`). The input-mode selection is purely a CLI concern - the same top-level config drives both broadcast and per-model behaviour depending on whether `--input-file` is present.
+**Two models, per-model inputs** - same top-level config as above (`x_plus_ml_vart_2models.json`), but `--input-file` is omitted so each model reads the JPEG declared in its own per-model `ifms-config` (ResNet50 reads `classification.jpg`, YOLOX-M reads `detections.jpg`). The input-mode selection is purely a CLI concern - the same top-level config drives both broadcast and per-model behavior depending on whether `--input-file` is present.
 
 ```bash
 x_plus_ml_vart --app-config /etc/vai/x_plus_ml_vart/json_configs/x_plus_ml_vart_2models.json --log-level 3
@@ -236,7 +236,7 @@ Per-tensor overrides are also supported via:
 
 where `<tensor_name>` must match the runner-reported tensor name from `ml_vart --get-model-info`.
 
-Behaviour:
+Behavior:
 
 - **Field not specified** → defaults to global (fully backward compatible).
 - **`CPU` / `HW`** (case-sensitive, uppercase) → used as given.
@@ -318,7 +318,7 @@ For multiple models, each model forms its own group separated by a divider row; 
 ## Additional Considerations
 
 - **Pipeline idle timeout**: the run is aborted if no frame completes for 30 seconds in normal mode or 5 seconds in benchmark mode, with a `[WARNING] Application exited with N frames still in pipeline` log line.
-- **Quantisation factor overrides**: by default the application reads the input and per-output-tensor quantisation factors from the compiled model. Setting `preprocess-config.quant-scale-factor` (single float, input side) or `postprocess-config.quant-scale-factors` (array of floats, one per output tensor) overrides the model-supplied values for that stage. See [../../docs/preprocessing_config.md](../../docs/preprocessing_config.md#common-fields) and [json_configs/README.md](json_configs/README.md#application-level-fields) for the field definitions.
+- **Quantization factor overrides**: by default the application reads the input and per-output-tensor quantization factors from the compiled model. Setting `preprocess-config.quant-scale-factor` (single float, input side) or `postprocess-config.quant-scale-factors` (array of floats, one per output tensor) overrides the model-supplied values for that stage. See [../../docs/preprocessing_config.md](../../docs/preprocessing_config.md#common-fields) and [json_configs/README.md](json_configs/README.md#application-level-fields) for the field definitions.
 
 ## Related Documents
 

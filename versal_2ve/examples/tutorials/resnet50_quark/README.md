@@ -83,30 +83,18 @@ This result matches the accuracy number in the model zoo - https://huggingface.c
 
 The following steps outline the process for quantizing the ResNet50 ONNX model.
 
-1. Prepare Calibration Data & Validation Data
-
-Create a folder for calibration data and download sample images (PNG or JPG). For example, use images from https://github.com/microsoft/onnxruntime-inference-examples/tree/main/quantization/image_classification/cpu/test_images as a quick start.
+Vitis AI 6.4 Docker image no longer includes OpenCV (cv2). Install it inside the container before quantizing:
 
 ```
-mkdir calib_data
-wget -O calib_data/daisy.jpg https://github.com/microsoft/onnxruntime-inference-examples/blob/main/quantization/image_classification/cpu/test_images/daisy.jpg?raw=true
+python3 -m pip install opencv-python-headless
 ```
 
-And prepare some pictures for validation:
+1. Run Quark Quantizer
+
+Inside the docker, run quantization. Use `--calib_data` to specify the folder of calibration images (PNG or JPG, default: `calib_data`):
 
 ```
-mkdir val_data
-wget -O val_data/daisy.jpg https://github.com/microsoft/onnxruntime-inference-examples/blob/main/quantization/image_classification/cpu/test_images/daisy.jpg?raw=true
-wget -O val_data/rose.jpg https://github.com/microsoft/onnxruntime-inference-examples/blob/main/quantization/image_classification/cpu/test_images/rose.jpg?raw=true
-wget -O val_data/tulip.jpg https://github.com/microsoft/onnxruntime-inference-examples/blob/main/quantization/image_classification/cpu/test_images/tulip.jpg?raw=true
-```
-
-3. Run Quark Quantizer
-
-Inside the docker, run quantization:
-
-```
-python3 quantize.py
+python3 quantize.py --calib_data <path/to/calib_data>
 ```
 
 Example output:
@@ -154,74 +142,6 @@ Overall, the tables help verify that compute-heavy layers like Conv and Gemm are
 
 After quantizing your model with Quark, it's important to verify that the quantization process hasn't significantly degraded model accuracy. 
 
-Quark provides a tool to compare the differences between different inference results using L2 Loss and other metrics. 
-
-1. Run Inference with float and quantized models
-
-Run CPU inference inside the docker. It will run inferences on CPU and save input numpy vectors for NPU processing. This step is required before running inference on the board.  
-
-```
-python3 runmodel_pre_cpu.py
-```
-
-2. Evaluation between CPU and NPU inferences
-
-Use the following command to compare inference results between CPU float (baseline) and CPU int8 (quantized) versions (running inside the docker):
-
-```
-python3 -m quark.onnx.tools.evaluate --baseline_results_folder output_cpu --quantized_results_folder output_cpu_vint8
-```
-
-Parameters:
-
-* baseline_results_folder: Directory containing inference results from the baseline model 
-
-* quantized_results_folder: Directory containing inference results from the model to be evaluated
-
-Example output:
-
-```
-Mean cos similarity: 0.9866917729377747
-Min cos similarity: 0.9761126041412354
-Mean l2 distance: 11.406590461730957
-Max l2 distance: 15.4661865234375
-Mean psnr: 30.162633856137592
-Min psnr: 26.91958248615265
-Mean ssim: 0.9931399822235107
-Min ssim: 0.9888220429420471
-```
-
-The evaluation tool provides several metrics to assess quantization quality. 
-
-Metric Definitions:
-
-| Metric | Description | Interpretation |
-|--------|------------|----------------|
-| Cosine Similarity | Measures how similar the output vectors are in direction (range: 0–1, where 1.0 = identical) | Higher is better. Values > 0.98 indicate good preservation of output patterns. |
-| L2 Distance | Euclidean distance measuring numerical differences between outputs | Lower is better. Smaller values indicate outputs are numerically closer. |
-| PSNR (Peak Signal-to-Noise Ratio) | Measures signal quality in decibels (dB) | Higher is better. Values > 30 dB indicate low quantization noise. |
-| SSIM (Structural Similarity Index) | Measures structural similarity (range: 0–1, where 1.0 = identical structure) | Higher is better. Values > 0.99 indicate excellent structural preservation. |
-
-For the ResNet50 model quantization above:
-
-* Cosine Similarity: The high mean cosine similarity (0.9867) indicates strong directional consistency between the quantized and original model outputs.
-
-* L2 Distance: The moderate L2 distance values suggest some numerical deviation, but not severe enough to significantly alter output behavior.
-
-* PSNR: A mean PSNR of 30.16 dB reflects acceptable signal fidelity with manageable quantization noise.
-
-* SSIM: The very high SSIM (0.9931 mean) demonstrates excellent structural preservation after quantization.
-
-**Note**: Metric thresholds may vary across different model architectures, as models can respond differently to quantization effects. Therefore, these metrics should be interpreted alongside task-level performance results for a reliable evaluation.
-
-In addition to the built-in evaluation capabilities, you can also develop and integrate domain specific post-processing scripts. These scripts can be tailored to specific use cases, enabling more detailed comparison of results or the computation of custom accuracy metrics. 
-
-Next, we evaluate the quantized ResNet50 model using the ImageNet dataset to measure its task-level performance.
-
-3. Evaluate the quantized model with ImageNet dataset
-
-Run the following command inside the docker:
-
 ```
 python3 evaluate.py --model models/resnet50-v1-12_quantized.onnx --data ../datasets/imagenet-1k/val_data/ --target=cpu
 ```
@@ -230,8 +150,8 @@ Example output:
 
 ```
 ===== Evaluation Result =====
-Top-1 Accuracy: 71.09%
-Top-5 Accuracy: 91.54%
+Top-1 Accuracy: 73.73%
+Top-5 Accuracy: 91.53%
 ```
 
 There is a slight accuracy drop after quantization, which is within the expected range.
@@ -251,14 +171,14 @@ python3 compile.py
 It takes time to compile the model. After compilation you get the following output:
 
 ```
-subpartition path = my_cache_dir/resnet50-v1-12_quantized/vaiml_par_0/0
+subpartition path = resnet50-v1-12_quantized/vaiml_par_0/0
 INFO: [VAIP-VAIML-PASS] No. of Operators :
 INFO:  VAIML     491
 INFO: [VAIP-VAIML-PASS] No. of Subgraphs :
 INFO:    NPU     1
 ```
 
-You can get more details about the compilation results by displaying the content of ``my_cache_dir/resnet50-v1-12_quantized/final-vaiml-pass-summary.txt`` :
+You can get more details about the compilation results by displaying the content of ``resnet50-v1-12_quantized/final-vaiml-pass-summary.txt`` :
 
 ```
 --------- Final Summary of VAIML Pass ----------
@@ -277,7 +197,13 @@ Compiler Information
   AIE Single Core Compiler: peano
   Recipes: mlopslib
   DP size: 1
-  TP size: 0
+  TP size: 6
+  Optimize Level: 2
+  Preferred Data Storage: auto
+  Threshold GOPs Percent: 20
+  Logging Level: info
+  ai_analyzer_profiling: false
+  ai_analyzer_enhanced_profiling: false
   Preemption: disabled
   Model data type: int8 quantized
 
@@ -286,12 +212,12 @@ Quantization Information
   ONNX Inference Tool: onnxruntime.quant
   Quark Opset: 1
 Number of operators in the model: 493
-GOPs of the model: 8.09703
+GOPs of the model: 8.09912
 Number of operators supported by VAIML: 491 (99.594%)
-GOPs supported by VAIML: 8.096 (99.993%)
+GOPs supported by VAIML: 8.099 (99.993%)
 Number of subgraphs supported by VAIML: 1
 Number of operators offloaded by VAIML: 491 (99.594%)
-GOPs offloaded by VAIML: 8.096 (99.993%)
+GOPs offloaded by VAIML: 8.099 (99.993%)
 Number of subgraphs offloaded by VAIML: 1
 Number of partitions offloaded to NPU: 1
 Number of partitions executed on CPU: 0
@@ -302,87 +228,13 @@ Stats for offloaded subgraphs
 Subgraph vaiml_par_0 stats: 
     Type: npu
     Operators: 491 (99.594%)
-    GOPs : 8.096 (99.993%)  OPs: 8,096,419,216
-    int8 ops %: 95.536
-
-Compilation Information
-  Frontend (FE): 29.5 s (7.0%)
-  Backend (BE): 386.8 s (92.2%)
-    AIE Compile: 165.7 s (39.5%)
-  Overhead (partitioner, cache, etc.): 3.2 s (0.8%)
-  Total: 419.5 s
-```
-
-
-Refer to Vitis AI User Guide for Versal AI Edge Series Gen 2, set up the VEK385 evaluation kit. On the board, run inference with the following command:
-
-```
-python3 runmodel.py
-```
-
-The script runs three inferences of the model and displays messages similar to the following:
-
-```
-Inference done
-```
-
-If you want to see detailed NPU execution logs, set the environment variable ``DEBUG_LOG_LEVEL=info`` before running the script:
-
-```
-export DEBUG_LOG_LEVEL=info
-python3 runmodel.py
-```
-
-The output includes the number of operators offloaded to the NPU and the number of NPU-executed subgraphs:
-
-```
-...... stat.cpp:198] [Vitis AI EP] No. of Operators :
-...... stat.cpp:198]  VAIML   491 
-...... stat.cpp:198] VITIS_EP_CPU     2 
-...... stat.cpp:198] 
-...... stat.cpp:198] [Vitis AI EP] No. of Subgraphs :
-...... stat.cpp:198]    NPU     1 
-...... stat.cpp:198] Actually running on NPU      1
-...... vitisai_compile_model.cpp:...] AVG CPU Usage ......%
-...... vitisai_compile_model.cpp:...] Peak Working Set size ...... MB
-......
-Inference done
+    GOPs : 8.099 (99.993%)  OPs: 8,098,515,216
+    int8 ops %: 95.538
 ```
 
 ## Evaluation between CPU and NPU inferences
 
-1. After obtaining the CPU and NPU inference results of the quantized model in the previous steps, run the following command inside the Docker to compare their output similarity:
-
-```
-python3 -m quark.onnx.tools.evaluate --baseline_results_folder output_cpu_vint8 --quantized_results_folder output_vek385
-```
-
-Example output:
-
-```
-Mean cos similarity: 0.9987082481384277
-Min cos similarity: 0.9984074831008911
-Mean l2 distance: 3.657916784286499
-Max l2 distance: 4.2315778732299805
-Mean psnr: 38.722272316614784
-Min psnr: 36.79283380508423
-Mean ssim: 0.9994073510169983
-Min ssim: 0.9993097186088562
-```
-
-The CPU and NPU inference results are nearly identical. Any differences are negligible and well within acceptable limits, so the NPU faithfully reproduces the CPU outputs:
-
-* Mean cosine similarity (0.9987) and minimum (0.9984): The output vectors are almost perfectly aligned in direction, indicating excellent preservation of feature patterns.
-
-* Mean L2 distance (3.66) and max (4.23): The numerical differences between CPU and NPU outputs are very small, showing minimal deviation.
-
-* Mean PSNR (38.72 dB) and minimum (36.79 dB): Very high signal quality, indicating low quantization or numerical noise.
-
-* Mean SSIM (0.9994) and minimum (0.9993): Structural similarity is near perfect, meaning the output structure is almost identical.
-
-2. Evaluate the quantized ResNet50 model using the ImageNet dataset to measure its task-level performance on NPU
-
-Evaluate the quantized int8 model accuracy on NPU (running on the board):
+Refer to Vitis AI User Guide for Versal AI Edge Series Gen 2, set up the VEK385 evaluation kit. Evaluate the quantized int8 model accuracy on NPU with the ImageNet dataset (running on the board):
 
 ```
 python3 -m pip install pillow tqdm torch torchvision
@@ -393,11 +245,8 @@ Example output:
 
 ```
 ===== Evaluation Result =====
-Top-1 Accuracy: 71.15%
+Top-1 Accuracy: 73.62%
 Top-5 Accuracy: 91.52%
-
-Total Inference Time (pure): 188.3308 seconds
-Inference FPS: 265.49 images/second
 ```
 
 The NPU inference results closely match the CPU results, with virtually identical Top-1 and Top-5 accuracies.
@@ -408,9 +257,9 @@ The table below compares model accuracy across data types and platforms:
 
 | Platform & Data Type | Accuracy (Top1) | Accuracy (Top5)| 
 |----------------------|----------------:|---------------:|
-| CPU FP32             | 74.11%          | 91.72%         | 
-| CPU INT8             | 71.09%          | 91.54%         | 
-| NPU INT8             | 71.15%          | 91.52%         | 
+| CPU FP32             | 74.11%          | 91.72%         |
+| CPU INT8             | 73.73%          | 91.53%         |
+| NPU INT8             | 73.62%          | 91.52%         |
 
 ## Optional: Quantization Using Random Data
 

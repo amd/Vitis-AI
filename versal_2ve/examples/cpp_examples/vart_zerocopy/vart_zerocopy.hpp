@@ -121,6 +121,9 @@ class VartZerocopyPipeline {
 
   std::unique_ptr<vart::VideoFrame> rgb_preprocess_input_frame_;
   std::vector<std::unique_ptr<vart::VideoFrame>> preproc_output_frames_;
+  // XRT group indexes for the preprocess VideoFrames. Loaded from image_processing.cfg [mem-bank].
+  uint8_t preprocess_in_mem_bank_;
+  uint8_t preprocess_out_mem_bank_;
 
   bool create_preprocess_input_frame_();
   bool upload_decoded_image_to_preprocess_input_();
