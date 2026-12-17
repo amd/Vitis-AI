@@ -35,6 +35,7 @@
 #include <opencv2/opencv.hpp>
 
 #include "common.h"
+#include "object_detection.h"
 #include "utils/log.h"
 #include "utils/parsing_combinators.h"
 #include "utils/vcd_stats.h"
@@ -78,7 +79,10 @@ static int setup_quantization_parameters(const struct options&             optio
 			    runner->get_tensors_info(vart::TensorDirection::INPUT, vart::TensorType::HW)[i].data_type;
 
 			if (inputTensors[i].data_type == vart::DataType::INT8)
-				inputTensors[i].size_in_bytes = inputTensors[i].size;
+			{
+				inputTensors[i].size_in_bytes            = inputTensors[i].size;
+				inputTensors[i].allocation_size_in_bytes = inputTensors[i].size;
+			}
 			else
 			{
 				vart_ml_log(LOG_ERR, "Unsupported external quantization data type for input\n");
@@ -92,7 +96,10 @@ static int setup_quantization_parameters(const struct options&             optio
 			    runner->get_tensors_info(vart::TensorDirection::OUTPUT, vart::TensorType::HW)[i].data_type;
 
 			if (outputTensors[i].data_type == vart::DataType::INT8)
-				outputTensors[i].size_in_bytes = outputTensors[i].size;
+			{
+				outputTensors[i].size_in_bytes            = outputTensors[i].size;
+				outputTensors[i].allocation_size_in_bytes = outputTensors[i].size;
+			}
 			else
 			{
 				vart_ml_log(LOG_ERR, "Unsupported external quantization data type for output\n");
@@ -110,7 +117,8 @@ static int allocate_input_tensors(const struct options&                         
                                   size_t                                                  inputCnt,
                                   size_t                                                  nbBatches,
                                   const std::vector<uint8_t>&                             ddr_in_list,
-                                  std::vector<std::vector<std::vector<vart::NpuTensor>>>& runInputTensors)
+                                  std::vector<std::vector<std::vector<vart::NpuTensor>>>& runInputTensors,
+                                  cpu_buffer_pool&                                        cpu_buffers)
 {
 	int err;
 
@@ -148,13 +156,13 @@ static int allocate_input_tensors(const struct options&                         
 					else
 					{
 						/* The performance are better when the load is shared between the DDRs */
-						runInputTensors[n][b].push_back(std::move(runner->allocate_npu_tensor(
-						    inputTensors[i], ddr_in_list[(b + i) % ddr_in_list.size()])));
+						runInputTensors[n][b].push_back(runner->allocate_npu_tensor(
+						    inputTensors[i], ddr_in_list[(b + i) % ddr_in_list.size()]));
 					}
 				}
 				else
 				{
-					auto* buf = std::malloc(inputTensors[i].size_in_bytes);
+					auto* buf = cpu_buffers.allocate(inputTensors[i].allocation_size_in_bytes);
 					runInputTensors[n][b].push_back(
 					    vart::NpuTensor(inputTensors[i], buf, vart::MemoryType::USER_POINTER_CMA));
 				}
@@ -171,8 +179,8 @@ static int allocate_output_tensors(const struct options&                        
                                    size_t                                                  outputCnt,
                                    size_t                                                  nbBatches,
                                    const std::vector<uint8_t>&                             ddr_out_list,
-                                   bool                                                    useGoldFiles,
-                                   std::vector<std::vector<std::vector<vart::NpuTensor>>>& runOutputTensors)
+                                   std::vector<std::vector<std::vector<vart::NpuTensor>>>& runOutputTensors,
+                                   cpu_buffer_pool&                                        cpu_buffers)
 {
 	int err;
 
@@ -208,21 +216,17 @@ static int allocate_output_tensors(const struct options&                        
 					else
 					{
 						/* The performance are better when the load is shared between the DDRs */
-						runOutputTensors[n][b].push_back(std::move(runner->allocate_npu_tensor(
-						    outputTensors[i], ddr_out_list[(b + i) % ddr_out_list.size()])));
+						runOutputTensors[n][b].push_back(runner->allocate_npu_tensor(
+						    outputTensors[i], ddr_out_list[(b + i) % ddr_out_list.size()]));
 					}
 				}
 				else
 				{
-					auto* buf = std::malloc(outputTensors[i].size_in_bytes);
+					auto* buf = cpu_buffers.allocate(outputTensors[i].allocation_size_in_bytes);
 					runOutputTensors[n][b].push_back(
 					    vart::NpuTensor(outputTensors[i], buf, vart::MemoryType::USER_POINTER_CMA));
 				}
 			}
-
-		// No need for more buffer, only one batch will be use
-		if (!useGoldFiles)
-			break;
 	}
 
 	return vart_ml_error::SUCCESS;
@@ -234,23 +238,24 @@ handle_input_allocation_failure(std::shared_ptr<vart::Runner>                   
                                 size_t                                                  inputCnt,
                                 const std::vector<uint8_t>&                             ddr_in_list,
                                 bool                                                    in_isNative,
-                                std::vector<std::vector<std::vector<vart::NpuTensor>>>& runInputTensors)
+                                std::vector<std::vector<std::vector<vart::NpuTensor>>>& runInputTensors,
+                                cpu_buffer_pool&                                        cpu_buffers)
 {
 	/* Clean-up previously allocated buffers before break */
 	runInputTensors.clear();
 
 	runInputTensors.resize(1);
-	runInputTensors[0].resize(runner->get_batch_size());
+	runInputTensors[0].resize(runner->get_batch_size(vart::TensorDirection::INPUT));
 
-	for (size_t b = 0; b < runner->get_batch_size(); b++)
+	for (size_t b = 0; b < runner->get_batch_size(vart::TensorDirection::INPUT); b++)
 		for (size_t i = 0; i < inputCnt; i++)
 			if (in_isNative)
 				/* The performance are better when the load is shared between the DDRs */
-				runInputTensors[0][b].push_back(std::move(
-				    runner->allocate_npu_tensor(inputTensors[i], ddr_in_list[(b + i) % ddr_in_list.size()])));
+				runInputTensors[0][b].push_back(
+				    runner->allocate_npu_tensor(inputTensors[i], ddr_in_list[(b + i) % ddr_in_list.size()]));
 			else
 			{
-				auto* buf = std::malloc(inputTensors[i].size_in_bytes);
+				auto* buf = cpu_buffers.allocate(inputTensors[i].allocation_size_in_bytes);
 				runInputTensors[0][b].push_back(
 				    vart::NpuTensor(inputTensors[i], buf, vart::MemoryType::USER_POINTER_CMA));
 			}
@@ -267,11 +272,20 @@ static vart::StatusCode wait_for_async_jobs(const std::vector<std::shared_ptr<va
 	for (size_t m = 0; m < runners.size(); m++)
 		for (size_t t = 0; t < thread_idx; t++)
 		{
-			status = runners[m]->wait(job_handle[m * nbThreads + t], std::chrono::milliseconds(TIMEOUT));
-			if (status != vart::StatusCode::SUCCESS)
+			vart::StatusCode job_status;
+			do
+			{
+				job_status =
+				    runners[m]->wait(job_handle[m * nbThreads + t], std::chrono::milliseconds(TIMEOUT));
+			} while (job_status == vart::StatusCode::JOB_PENDING);
+			if (job_status != vart::StatusCode::SUCCESS)
+			{
+				if (status == vart::StatusCode::SUCCESS)
+					status = job_status;
 				std::cout << red << "[TEST_ERROR] "
 				          << std::any_cast<std::string>(runners[m]->get_property("model_name"))
 				          << " failed during execute." << reset << std::endl;
+			}
 
 			struct vcd_context vcd_context = { VCD_GLOBAL_ID, t };
 			vcd_event(vcd_context, execute_loop_id, 0);
@@ -297,10 +311,9 @@ static void display_execution_fps(const struct options& options,
 	          << std::flush;
 }
 
-// TODO: Get the correct gold file if native is true
 static int read_gold_file(const std::string& filename,
                           const std::string& data_type,
-                          size_t             tensor_size,
+                          size_t             batch_size,
                           void**             gold_ptr,
                           size_t*            element_size)
 {
@@ -314,15 +327,15 @@ static int read_gold_file(const std::string& filename,
 		if (err)
 			return err;
 		*gold_ptr     = gold_float.data();
-		*element_size = tensor_size * sizeof(float);
+		*element_size = gold_float.size() / batch_size * sizeof(float);
 	}
-	else if (data_type == "UINT8")
+	else if (data_type == "UINT8" || data_type == "INT8")
 	{
 		err = readBinFile(filename, gold_uint8);
 		if (err)
 			return err;
 		*gold_ptr     = gold_uint8.data();
-		*element_size = tensor_size * sizeof(uint8_t);
+		*element_size = gold_uint8.size() / batch_size * sizeof(uint8_t);
 	}
 	else
 		return vart_ml_error::CONFIG_INVALID_QUANTIZATION_TYPE;
@@ -340,19 +353,21 @@ static int load_gold_inputs(const struct options&                               
                             size_t                                                  inputCnt,
                             size_t                                                  nbBatches,
                             size_t                                                  model_idx,
+                            size_t                                                  snapshot_batch_size,
                             std::vector<std::vector<std::vector<vart::NpuTensor>>>& runInputTensors)
 {
 	int err;
 	for (size_t n = 0; n < nbBatches; n++)
 		for (size_t i = 0; i < inputCnt; i++)
 		{
-			void*  gold_in;
-			size_t gold_size;
-			err = read_gold_file(options.goldFiles[model_idx].at(inputTensors[i].name)[n],
-			                     options.data_types[model_idx].at(inputTensors[i].name),
-			                     inputTensors[i].size,
-			                     &gold_in,
-			                     &gold_size);
+			void*       gold_in;
+			size_t      gold_size;
+			std::string gold_name = gold_file_name(inputTensors[i].name);
+			err                   = read_gold_file(options.inputGoldFiles[model_idx].at(gold_name)[n],
+                                 options.data_types[model_idx].at(gold_name),
+                                 snapshot_batch_size,
+                                 &gold_in,
+                                 &gold_size);
 			if (err)
 				return vart_ml_log_err_msg(
 				    (vart_ml_error::vart_ml_error_id)err,
@@ -361,9 +376,10 @@ static int load_gold_inputs(const struct options&                               
 				    options.data_types[model_idx].at(inputTensors[i].name).c_str());
 
 			for (size_t b = 0; b < options.batchSize; b++)
-				memcpy(runInputTensors[n][b][i].get_virtual_address(),
-				       &((uint8_t*)gold_in)[b * gold_size],
-				       gold_size);
+			{
+				const uint8_t* src = &((const uint8_t*)gold_in)[b * gold_size];
+				memcpy(runInputTensors[n][b][i].get_virtual_address(), src, gold_size);
+			}
 		}
 
 	return vart_ml_error::SUCCESS;
@@ -375,13 +391,15 @@ static int preprocess_images(const struct options&                              
                              size_t                                                  inputCnt,
                              const std::vector<float>&                               quant_coeff_in,
                              size_t                                                  runner_idx,
+                             size_t                                                  snapshot_batch_size,
                              std::vector<std::vector<std::vector<vart::NpuTensor>>>& runInputTensors)
 {
 	int err;
 
 	if (options.useSnapshotGold)
 	{
-		err = load_gold_inputs(options, inputTensors, inputCnt, nbBatches, runner_idx, runInputTensors);
+		err = load_gold_inputs(
+		    options, inputTensors, inputCnt, nbBatches, runner_idx, snapshot_batch_size, runInputTensors);
 		if (err)
 			return err;
 	}
@@ -408,19 +426,20 @@ static int evaluate_snapshot_gold_accuracy(
     const std::vector<size_t>&                                                 outputCnt,
     size_t                                                                     nbBatches,
     const std::vector<std::vector<std::vector<std::vector<vart::NpuTensor>>>>& runOutputTensors,
-    float                                                                      accuracy[][2])
+    std::vector<std::pair<float, float>>&                                      accuracy)
 {
 	int err;
 	for (size_t n = 0; n < nbBatches; n++)
 		for (size_t m = 0; m < runners.size(); m++)
 			for (size_t i = 0; i < outputCnt[m]; i++)
 			{
-				std::string gold_data_type = options.data_types[m].at(outputTensors[m][i].name);
+				std::string gold_name      = gold_file_name(outputTensors[m][i].name);
+				std::string gold_data_type = options.data_types[m].at(gold_name);
 				void*       gold_ptr;
 				size_t      element_size;
-				err = read_gold_file(options.goldFiles[m].at(outputTensors[m][i].name)[n],
+				err = read_gold_file(options.outputGoldFiles[m].at(gold_name)[n],
 				                     gold_data_type,
-				                     outputTensors[m][i].size,
+				                     runners[m]->get_batch_size(vart::TensorDirection::OUTPUT),
 				                     &gold_ptr,
 				                     &element_size);
 				if (err)
@@ -430,20 +449,48 @@ static int evaluate_snapshot_gold_accuracy(
 					    outputTensors[m][i].name.c_str(),
 					    gold_data_type.c_str());
 
-				std::vector<uint8_t> results(element_size * options.batchSize);
-				for (size_t b = 0; b < options.batchSize; b++)
-					memcpy(&results[b * element_size],
-					       runOutputTensors[m][n][b][i].get_virtual_address(),
-					       element_size);
-
-				bool match = (memcmp(results.data(), gold_ptr, element_size * options.batchSize) == 0);
-				if (match)
+				// Read the full padded native allocation: a logical-size memcpy can use unaligned
+				// tail accesses on NPU DDR. Compare only element_size bytes against the gold below.
+				size_t copy_size =
+				    options.out_isNative ? outputTensors[m][i].allocation_size_in_bytes : element_size;
+				bool match;
+				if (gold_data_type == "FLOAT32" && m < options.gold_rtol.size())
 				{
-					accuracy[m][0] += options.batchSize;
-					accuracy[m][1] += options.batchSize;
+					float        rtol                  = options.gold_rtol[m];
+					float        atol                  = options.gold_atol[m];
+					const float* gold_f                = static_cast<const float*>(gold_ptr);
+					size_t       gold_elems_per_sample = element_size / sizeof(float);
+					match                              = true;
+					for (size_t b = 0; b < options.batchSize && match; b++)
+					{
+						std::vector<float> result(copy_size / sizeof(float));
+						memcpy(result.data(), runOutputTensors[m][n][b][i].get_virtual_address(), copy_size);
+						for (size_t e = 0; e < gold_elems_per_sample && match; e++)
+							if (std::fabs(result[e] - gold_f[b * gold_elems_per_sample + e])
+							    > atol + rtol * std::fabs(gold_f[b * gold_elems_per_sample + e]))
+								match = false;
+					}
 				}
 				else
-					vart_ml_log(LOG_INFO,
+				{
+					match = true;
+					for (size_t b = 0; b < options.batchSize && match; b++)
+					{
+						std::vector<uint8_t> result(copy_size);
+						memcpy(result.data(), runOutputTensors[m][n][b][i].get_virtual_address(), copy_size);
+						const uint8_t* gold_sample = static_cast<const uint8_t*>(gold_ptr) + b * element_size;
+						if (memcmp(result.data(), gold_sample, element_size) != 0)
+							match = false;
+					}
+				}
+
+				if (match)
+				{
+					accuracy[m].first += options.batchSize;
+					accuracy[m].second += options.batchSize;
+				}
+				else
+					vart_ml_log(LOG_ERR,
 					            "%sMismatch at image %zu for output %s of model %s%s\n",
 					            red.c_str(),
 					            n * options.batchSize,
@@ -462,7 +509,7 @@ static int evaluate_image_gold_accuracy(
     size_t                                                               nbBatches,
     std::vector<std::vector<std::vector<std::vector<vart::NpuTensor>>>>& runOutputTensors,
     size_t&                                                              nbComparedImages,
-    float                                                                accuracy[][2])
+    std::vector<std::pair<float, float>>&                                accuracy)
 {
 	int err = 0;
 
@@ -505,7 +552,7 @@ static int evaluate_image_gold_accuracy(
 static int print_snapshot_gold_summary(const struct options&                             options,
                                        const std::vector<std::shared_ptr<vart::Runner>>& runners,
                                        const std::vector<size_t>&                        outputCnt,
-                                       float                                             accuracy[][2])
+                                       const std::vector<std::pair<float, float>>&       accuracy)
 {
 	int err = 0;
 
@@ -519,7 +566,7 @@ static int print_snapshot_gold_summary(const struct options&                    
 		                                accuracy[m],
 		                                options.nbImages * outputCnt[m]);
 
-		if (accuracy[m][0] != options.nbImages * outputCnt[m])
+		if (accuracy[m].first != options.nbImages * outputCnt[m])
 		{
 			vart_ml_log(LOG_INFO,
 			            "[AMD] %s[TEST_ERROR]: %s: found mismatch with gold.%s\n",
@@ -582,11 +629,25 @@ int main(int argc, char* argv[])
 	opts.push_back({ "useExternalQuant", no_argument, nullptr, OPT_USE_EXTERNAL_QUANT });
 	opts.push_back({ "useOnnxSubgraphs", no_argument, nullptr, OPT_USE_ONNX_SUBGRAPHS });
 	opts.push_back({ "useSnapshotGold", no_argument, nullptr, OPT_USE_SNAPSHOT_GOLD });
+	opts.push_back({ "postprocess", no_argument, nullptr, OPT_POSTPROCESS });
+	opts.push_back({ "confThreshold", required_argument, nullptr, OPT_CONF_THRESHOLD });
+	opts.push_back({ "classes", required_argument, nullptr, OPT_CLASSES });
+	opts.push_back({ "dumpCocoJson", required_argument, nullptr, OPT_DUMP_COCO_JSON });
 	opts.push_back({ nullptr, 0, nullptr, 0 });
 
 	int err = read_options(argc, argv, options, opts.data(), /*multi_snapshot=*/true);
 	if (err)
 		return err;
+
+	const bool dumpCoco = !options.dumpCocoJson.empty();
+	if (options.postprocess
+	    && (options.snapshots.size() > 1 || options.out_isNative || options.useSnapshotGold))
+		return vart_ml_log_err_msg(vart_ml_error::TOOLS_BAD_USAGE,
+		                           "--postprocess and --dumpCocoJson need a single snapshot and are not "
+		                           "compatible with --useSnapshotGold or a native output data format.\n");
+	if (dumpCoco && options.imgPath.empty() && options.images_paths.empty())
+		return vart_ml_log_err_msg(vart_ml_error::TOOLS_BAD_USAGE,
+		                           "--dumpCocoJson needs --imgPath images.\n");
 
 	std::unordered_map<std::string, std::any> runner_options;
 	setup_options(options, runner_options);
@@ -607,8 +668,7 @@ int main(int argc, char* argv[])
 	/* Number of images that got compared to a gold file. */
 	size_t nbComparedImages = options.nbImages;
 
-	float accuracy[runners.size()][2];
-	memset(accuracy, 0, sizeof(accuracy));
+	std::vector<std::pair<float, float>> accuracy(runners.size(), std::make_pair(0, 0));
 
 	/* Create the input buffers */
 	std::vector<std::vector<vart::NpuTensorInfo>> inputTensors(runners.size());
@@ -619,7 +679,7 @@ int main(int argc, char* argv[])
 	std::vector<size_t>                           outputCnt(runners.size());
 
 	/* Set to true if memory is insufficient to pre-allocate all batches; switches to on-the-fly mode. */
-	int inbuf_alloc_fail = false;
+	bool inbuf_alloc_fail = false;
 
 	/* Note: FPS will be displayed if all input images were preprocessed prior to inference execution. */
 	bool display_fps = true;
@@ -631,9 +691,14 @@ int main(int argc, char* argv[])
 	/* Prepare the quantization parameters */
 	std::vector<std::vector<float>> quant_coeff_in(runners.size());
 
+	/* CPU buffers outlive all tensor views, including on early returns. */
+	cpu_buffer_pool cpu_buffers;
+
 	/* Prepare run tensors [nb runners][nb batches][batch size][nb inputs/outputs] */
 	std::vector<std::vector<std::vector<std::vector<vart::NpuTensor>>>> runInputTensors(runners.size());
 	std::vector<std::vector<std::vector<std::vector<vart::NpuTensor>>>> runOutputTensors(runners.size());
+
+	runner_cleanup cleanup(runners);
 
 	bool useGoldFiles = options.useSnapshotGold || !options.gold.empty();
 
@@ -643,7 +708,9 @@ int main(int argc, char* argv[])
 	size_t                    onnx_scratch_total = 0;
 	std::map<uint8_t, size_t> needed_ddr_all;
 	std::map<uint8_t, size_t> needed_ddr_fly;
-	size_t                    output_batches = useGoldFiles ? nbBatches : 1;
+	/* Retain outputs for validation or postprocessing after inference. */
+	const bool keep_outputs   = useGoldFiles || options.postprocess;
+	size_t     output_batches = keep_outputs ? nbBatches : std::min(nbBatches, options.nbThreads);
 
 	for (size_t m = 0; m < runners.size(); m++)
 	{
@@ -673,17 +740,24 @@ int main(int argc, char* argv[])
 		if (err)
 			return err;
 
+		if (options.postprocess)
+		{
+			err = validate_yolo_output(options, outputTensors[m]);
+			if (err)
+				return err;
+		}
+
 		/* Accumulate CMA (heap) budget across runners */
 		if (!options.in_isNative || !options.out_isNative)
 		{
 			size_t bytes_per_input = 0;
 			if (!options.in_isNative)
 				for (const auto& t : inputTensors[m])
-					bytes_per_input += t.size_in_bytes;
+					bytes_per_input += t.allocation_size_in_bytes;
 			size_t bytes_per_output = 0;
 			if (!options.out_isNative)
 				for (const auto& t : outputTensors[m])
-					bytes_per_output += t.size_in_bytes;
+					bytes_per_output += t.allocation_size_in_bytes;
 
 			size_t out_cost = output_batches * options.batchSize * bytes_per_output;
 			needed_heap_all += nbBatches * options.batchSize * bytes_per_input + out_cost;
@@ -753,7 +827,8 @@ int main(int argc, char* argv[])
 			                             inputCnt[m],
 			                             nbBatches,
 			                             ddr_in_list[m],
-			                             runInputTensors[m]);
+			                             runInputTensors[m],
+			                             cpu_buffers);
 			if (err)
 				return err;
 		}
@@ -764,7 +839,8 @@ int main(int argc, char* argv[])
 			                                inputCnt[m],
 			                                ddr_in_list[m],
 			                                options.in_isNative,
-			                                runInputTensors[m]);
+			                                runInputTensors[m],
+			                                cpu_buffers);
 			display_fps = false;
 		}
 
@@ -773,18 +849,24 @@ int main(int argc, char* argv[])
 		                              runners[m],
 		                              outputTensors[m],
 		                              outputCnt[m],
-		                              nbBatches,
+		                              output_batches,
 		                              ddr_out_list[m],
-		                              useGoldFiles,
-		                              runOutputTensors[m]);
+		                              runOutputTensors[m],
+		                              cpu_buffers);
 		if (err)
 			return err;
 
 		/* Preprocess all images here to allow repeat and/or multi-threading */
 		if (!inbuf_alloc_fail)
 		{
-			err = preprocess_images(
-			    options, nbBatches, inputTensors[m], inputCnt[m], quant_coeff_in[m], m, runInputTensors[m]);
+			err = preprocess_images(options,
+			                        nbBatches,
+			                        inputTensors[m],
+			                        inputCnt[m],
+			                        quant_coeff_in[m],
+			                        m,
+			                        runners[m]->get_batch_size(vart::TensorDirection::INPUT),
+			                        runInputTensors[m]);
 			if (err)
 				return err;
 		}
@@ -817,14 +899,18 @@ int main(int argc, char* argv[])
 				}
 
 				size_t batch_idx     = inbuf_alloc_fail ? 0 : n;
-				size_t batch_idx_out = useGoldFiles ? n : 0;
+				size_t batch_idx_out = keep_outputs ? n : thread_idx;
 
 				if (runners.size() > 1 || options.isMultiThread)
+				{
 					job_handle[m][thread_idx] = runners[m]->execute_async(runInputTensors[m][batch_idx],
 					                                                      runOutputTensors[m][batch_idx_out]);
+					status                    = job_handle[m][thread_idx].status;
+				}
 				else
 					status = runners[m]->execute(runInputTensors[m][batch_idx],
 					                             runOutputTensors[m][batch_idx_out]);
+
 				if (status != vart::StatusCode::SUCCESS)
 				{
 					std::cout << red << "[TEST_ERROR] "
@@ -862,6 +948,16 @@ int main(int argc, char* argv[])
 	}
 	std::cout << std::endl;
 
+	PostprocessStats pp_stats;
+	if (options.postprocess)
+	{
+		// Retained outputs contain the final inference repetition.
+		err = postprocess_yolo_outputs(
+		    pp_stats, options, runners[0], inputTensors[0][0], outputTensors[0], runOutputTensors[0]);
+		if (err)
+			return err;
+	}
+
 	if (options.useSnapshotGold)
 	{
 		err = evaluate_snapshot_gold_accuracy(
@@ -869,7 +965,9 @@ int main(int argc, char* argv[])
 		if (err)
 			return err;
 
-		err += print_snapshot_gold_summary(options, runners, outputCnt, accuracy);
+		err = print_snapshot_gold_summary(options, runners, outputCnt, accuracy);
+		if (err)
+			return err;
 	}
 	// Without the categories or the gold, the accuracy can not be calculated.
 	else if (!options.images_paths.empty() && !options.categories.empty() && !options.gold.empty())
@@ -882,11 +980,7 @@ int main(int argc, char* argv[])
 
 	print_final_performance_summary(
 	    options, runners, display_fps, options.repeatCnt * options.nbImages, elapsed_s.count());
-
-	if (!options.in_isNative)
-		free_tensor_buffers(runInputTensors);
-	if (!options.out_isNative)
-		free_tensor_buffers(runOutputTensors);
+	print_postprocess_summary(options, pp_stats);
 
 	return static_cast<int>(status);
 }

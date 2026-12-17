@@ -36,4 +36,3 @@ install: install-c-lib
 
 install-c-lib:
 	install -D $(runner_TARGET) $(DESTDIR)$(PREFIX)/lib/$(runner_LIB)
-	install -D npu_runner/npu_runner.h $(DESTDIR)$(PREFIX)/include/npu_runner/npu_runner.h

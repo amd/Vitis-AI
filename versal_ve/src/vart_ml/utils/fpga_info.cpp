@@ -17,11 +17,13 @@
  */
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <pwd.h>
 #include <sstream>
 #include <stdexcept>
@@ -49,6 +51,32 @@ static std::string currentDirectory()
 	free(dirChar);
 
 	return (currentDir.str());
+}
+
+int get_fpga_info_uint32(const std::map<std::string, std::string>& fpga_info,
+                         const char*                               attribute,
+                         uint32_t&                                 result)
+{
+	const auto it = fpga_info.find(attribute);
+	if (it == fpga_info.end())
+		return vart_ml_log_err_msg(
+		    vart_ml_error::CONFIG_UNEXPECTED_ARG_VALUE, "Missing attribute in fpga_info: %s.\n", attribute);
+
+	const auto&  value           = it->second;
+	const size_t first_non_space = value.find_first_not_of(" \t\n\r\f\v");
+	char*        end;
+	errno                    = 0;
+	const uint64_t parsed_id = parse_uint_c(value.c_str(), &end);
+	if (errno == ERANGE || end == value.c_str() || end != value.c_str() + value.size()
+	    || (first_non_space != std::string::npos && value[first_non_space] == '-') || parsed_id > UINT32_MAX)
+		return vart_ml_log_err_msg(
+		    vart_ml_error::CONFIG_UNEXPECTED_ARG_VALUE,
+		    "Invalid fpga_info attribute %s: '%s'; expected an unsigned 32-bit integer.\n",
+		    attribute,
+		    value.c_str());
+
+	result = static_cast<uint32_t>(parsed_id);
+	return vart_ml_error::SUCCESS;
 }
 
 std::vector<size_t> convertToVector(const std::string& src)
@@ -132,8 +160,16 @@ static int shellExpansion(const std::string& src, std::string& dst)
 
 static int parse_vaiswIni()
 {
-	if (vaiswIni.empty())
+	static std::mutex config_mutex;
+	static bool       initialized = false;
+
+	std::lock_guard<std::mutex> lock(config_mutex);
+
+	if (!initialized)
 	{
+		/* Publish only a complete configuration; readers keep pointers into this map. */
+		std::map<std::string, std::string> config;
+
 		/* System directory*/
 		char* system_file_path = getenv("VAISW_INSTALL_DIR");
 
@@ -152,7 +188,7 @@ static int parse_vaiswIni()
 			if (err)
 				return err;
 
-			err = map_from_file(dst, vaiswIni);
+			err = map_from_file(dst, config);
 			if (err)
 				return err;
 		}
@@ -168,7 +204,7 @@ static int parse_vaiswIni()
 			if (err)
 				return err;
 
-			err = map_from_file(dst, vaiswIni);
+			err = map_from_file(dst, config);
 			if (err)
 				return err;
 		}
@@ -184,10 +220,12 @@ static int parse_vaiswIni()
 			if (err)
 				return err;
 
-			err = map_from_file(dst, vaiswIni);
+			err = map_from_file(dst, config);
 			if (err)
 				return err;
 		}
+		vaiswIni    = std::move(config);
+		initialized = true;
 	}
 
 	return vart_ml_error::SUCCESS;

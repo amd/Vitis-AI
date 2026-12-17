@@ -136,7 +136,7 @@ static inline size_t sizeOfDataType(data_type_t data_type)
 
 static inline bool is_core_config_addr(uint64_t addr, FpgaArchitecture arch)
 {
-	if (arch == AIEML_V1C)
+	if (arch == AIEML_V1C || arch == AIEML_V2A)
 		return addr == CONFIG_OFFSET_VERSAL_V1C;
 
 	if (arch == V1 && (MCTRL_MEM_BASE_USCALE <= addr && addr < MCTRL_MEM_BASE_USCALE + MCTRL_MEM_LEN_USCALE))
@@ -159,7 +159,8 @@ static inline bool is_core_config_addr(uint64_t addr, FpgaArchitecture arch)
 static inline bool is_supervisor_config_addr(uint64_t addr, FpgaArchitecture arch)
 {
 	/* Supervisor configuration is not recorded for V1C */
-	return (arch != AIEML_V1C) && (SUPERVISOR_REG_OFFSET <= addr) && (addr <= SUPERVISOR_REG_SYS_OFFSET);
+	return (arch != AIEML_V1C) && (arch != AIEML_V2A) && (SUPERVISOR_REG_OFFSET <= addr)
+	       && (addr <= SUPERVISOR_REG_SYS_OFFSET);
 }
 
 /**
@@ -378,12 +379,12 @@ typedef struct npu_snapshot
 int npu_run_snapshot(struct npu_snapshot* snap);
 
 /**
- * @brief Execute all the commands in a snapshot config file in binary format.
+ * @brief Load a snapshot from per-DDR binary files and a separate SRV file.
  *
  * @param snap Snapshot to run.
  * @return int The Vart ML error (vart_ml_error_id) code of the operation.
  */
-int npu_run_snapshot_bin(struct npu_snapshot* snap, std::ifstream& snapshot);
+int npu_run_snapshot_bin(struct npu_snapshot* snap);
 
 /**
  * @brief Execute all the commands in a snapshot config file in text format.

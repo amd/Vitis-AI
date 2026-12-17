@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <unistd.h>
 
 #include "io/io.h"
@@ -46,6 +47,7 @@ struct npu_clock_frequency
 };
 
 static std::map<size_t, struct npu_clock_frequency> clock_state;
+static std::mutex                                   clock_state_mutex;
 
 struct mmcm_config
 {
@@ -67,6 +69,8 @@ struct mmcm_config
 
 int npu_set_clock_state(uint32_t ip_idx)
 {
+	std::lock_guard<std::mutex> lock(clock_state_mutex);
+
 	const char* info;
 	int         err;
 
@@ -115,7 +119,7 @@ int npu_set_clock_state(uint32_t ip_idx)
 	if (err)
 		return err;
 
-	if (arch != FpgaArchitecture::AIEML_V1C)
+	if (arch != FpgaArchitecture::AIEML_V1C && arch != FpgaArchitecture::AIEML_V2A)
 	{
 		err = npu_measure_freq(CLK_2X, ip_idx, 0, &clock_state[ip_idx].frequency2x);
 		if (err)
@@ -304,7 +308,9 @@ int npu_change_mmcm_freq(uint32_t ip_idx, const float target_freq)
 		if (err)
 			return err;
 
-		uint64_t cfg_base = (arch == FpgaArchitecture::AIEML_V1C) ? MMCM_CFG_BASE_V1C : MMCM_CFG_BASE;
+		uint64_t cfg_base = (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
+		                        ? MMCM_CFG_BASE_V1C
+		                        : MMCM_CFG_BASE;
 
 		npu_write_cfg(cfg_base, (uint32_t*)&data, 1, ip_idx);
 
@@ -387,7 +393,9 @@ int npu_read_mmcm_freq(uint32_t ip_idx, float* freq)
 		if (err)
 			return err;
 
-		uint64_t cfg_base = (arch == FpgaArchitecture::AIEML_V1C) ? MMCM_CFG_BASE_V1C : MMCM_CFG_BASE;
+		uint64_t cfg_base = (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
+		                        ? MMCM_CFG_BASE_V1C
+		                        : MMCM_CFG_BASE;
 
 		npu_write_cfg(cfg_base, (uint32_t*)&data, 1, ip_idx);
 
@@ -593,8 +601,15 @@ int npu_measure_freq(enum clock clk, uint32_t ip_idx, size_t ddr_idx, float* fre
 		                           ddr_idx,
 		                           clk);
 
+	FpgaArchitecture arch;
+	int              err = npu_get_architecture(&arch);
+	if (err)
+		return err;
+
 	// Control bus clock frequency check
-	if (ref_clk_ratio == 0)
+	if (arch == FpgaArchitecture::AIEML_V2A)
+		ref_clk_ratio = 1;
+	else if (ref_clk_ratio == 0)
 	{
 		vart_ml_log_level log_lvl = (force_print) ? LOG_INFO : LOG_DBG;
 		float             measured_freq;
@@ -689,6 +704,8 @@ int npu_measure_freq(enum clock clk, uint32_t ip_idx, size_t ddr_idx, float* fre
 
 int npu_read_preciseTimer(uint32_t ip_idx, struct timespec* precise_time)
 {
+	std::lock_guard<std::mutex> lock(clock_state_mutex);
+
 	uint32_t hwNbCyclesCounter = 0;
 	int      err;
 
@@ -709,7 +726,7 @@ int npu_read_preciseTimer(uint32_t ip_idx, struct timespec* precise_time)
 	else
 		npu_read_cfg(TIMER_OFFSET_VERSAL_V1C, &hwNbCyclesCounter, 1, ip_idx);
 
-	*precise_time = (arch == FpgaArchitecture::AIEML_V1C)
+	*precise_time = (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
 	                    ? timespecfrom(hwNbCyclesCounter / clock_state[ip_idx].frequency4x)
 	                    : timespecfrom(hwNbCyclesCounter / clock_state[ip_idx].frequency2x);
 

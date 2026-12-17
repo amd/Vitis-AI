@@ -94,8 +94,8 @@ static int run_mem_access(struct addr addr, uint8_t* buf, MemAccessType type, Fp
 	// Addresses should fit in 36 bits (44 in v1c).
 	if (addr.phy_addr >= pow(2, 36) && arch == V1)
 		throw std::range_error("Attempting to access a DDR address wider than 36 bits.");
-	else if (addr.phy_addr >= pow(2, 44))
-		throw std::range_error("Attempting to access a DDR address wider than 44 bits.");
+	else if (addr.phy_addr >= pow(2, 45))
+		throw std::range_error("Attempting to access a DDR address wider than 45 bits.");
 
 	int     err;
 	uint8_t data[64];
@@ -224,7 +224,7 @@ static int parse_mem_access(npu_snapshot_t* snap, std::stringstream& ss, FpgaArc
 		                         + std::to_string(npu_get_nb_ddrs() - 1) + ")");
 
 	struct addr addr;
-	if (arch == AIEML_V1C || snap->is_nbuff_en)
+	if (arch == AIEML_V1C || arch == AIEML_V2A || snap->is_nbuff_en)
 	{
 		addr = ref_addr[index];
 
@@ -234,7 +234,8 @@ static int parse_mem_access(npu_snapshot_t* snap, std::stringstream& ss, FpgaArc
 		 * written in snapshot.
 		 * In other archs, access' DDR_offset is expressed as physical address.
 		 */
-		uint64_t phy_access = (arch == AIEML_V1C) ? (npu_get_extmemBaseAddr(index) + offset) : offset;
+		uint64_t phy_access =
+		    (arch == AIEML_V1C || arch == AIEML_V2A) ? (npu_get_extmemBaseAddr(index) + offset) : offset;
 		uint64_t ddr_offset = phy_access - snap->config_addr_in_snap[index];
 
 		addr.phy_addr += ddr_offset;

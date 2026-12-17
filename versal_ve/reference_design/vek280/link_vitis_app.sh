@@ -1,0 +1,1 @@
+../common/edf/link_vitis_app.sh

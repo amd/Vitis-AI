@@ -1,3 +1,7 @@
+# ===========================================================
+# Copyright(C) 2025-2026 Advanced Micro Devices Inc.  All Rights Reserved.
+# ===========================================================
+
 set pp_seg [get_bd_addr_segs pp_top_0/axi_mm_aie_pp_0/reg0]
 
 foreach s_axi_pin [get_bd_intf_pins aggr_noc/S*_AXI] {

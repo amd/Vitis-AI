@@ -1,3 +1,7 @@
+# ===========================================================
+# Copyright(C) 2025-2026 Advanced Micro Devices Inc.  All Rights Reserved.
+# ===========================================================
+
 import os
 import re
 import sys

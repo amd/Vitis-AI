@@ -77,6 +77,7 @@ struct npu_device
 	void (*ddr_sync_to_device)(void* handle, void* buffer);
 	void (*ddr_sync_from_device)(void* handle, void* buffer);
 	int (*ddr_export_buffer)(void* handle, void* buffer);
+	void* (*ddr_import_dma_buf)(void* handle, int dma_fd, size_t size);
 	int (*wait_interrupt)(void* handle, uint32_t ip_idx);
 	unsigned int (*get_ip_fpga_info_attribute)(void* handle, uint32_t ip_idx, char* attr);
 	char* (*get_boardname)(void* handle, uint32_t ip_idx);
@@ -146,8 +147,9 @@ static void* lib_handle = NULL;
 
 static void npu_init_ip_mutex(void)
 {
-	ip_lock = (pthread_mutex_t*)malloc(npu_get_nb_ip() * sizeof(pthread_mutex_t));
-	for (size_t i = 0; i < npu_get_nb_ip(); i++)
+	size_t nb_lock = npu_get_nb_ip() + npu_get_nb_pp();
+	ip_lock        = (pthread_mutex_t*)malloc(nb_lock * sizeof(pthread_mutex_t));
+	for (size_t i = 0; i < nb_lock; i++)
 		pthread_mutex_init(&ip_lock[i], NULL);
 }
 
@@ -183,6 +185,7 @@ static struct npu_device* npu_init_device(void* io_lib)
 	npu_device->ddr_sync_to_device         = dlsym(io_lib, "ddr_sync_to_device");
 	npu_device->ddr_sync_from_device       = dlsym(io_lib, "ddr_sync_from_device");
 	npu_device->ddr_export_buffer          = dlsym(io_lib, "ddr_export_buffer");
+	npu_device->ddr_import_dma_buf         = dlsym(io_lib, "ddr_import_dma_buf");
 	npu_device->wait_interrupt             = dlsym(io_lib, "wait_interrupt");
 	npu_device->get_ip_fpga_info_attribute = dlsym(io_lib, "get_ip_fpga_info_attribute");
 	npu_device->get_boardname              = dlsym(io_lib, "get_boardname");
@@ -203,10 +206,17 @@ static struct npu_device* npu_init_device(void* io_lib)
 static int npu_destroy_ip_context(void)
 {
 	int err = device->destroy_ip_context(io_handle);
+	// Only a refusal leaves the backend context intact.
+	if (err == IO_CONTEXT_IN_USE)
+		return err;
+
 	dlclose(lib_handle);
 	free(ip_lock);
 	free(device);
 
+	lib_handle        = NULL;
+	ip_lock           = NULL;
+	device            = NULL;
 	io_handle         = NULL;
 	connection_status = UNCONNECTED;
 
@@ -362,13 +372,18 @@ int npu_connect_ip(uint32_t ip_idx)
 
 	bool is_pp;
 	err = device->get_ip_is_pp(io_handle, ip_idx, &is_pp);
+	if (!err && !is_pp)
+		err = device->get_architecture(io_handle, &arch);
+
 	if (err)
+	{
+		// Release this call's connection reference if a later query fails.
+		// Preserve the original query error even if disconnection also fails.
+		device->disconnect_ip(io_handle, ip_idx);
 		return err;
+	}
 
-	if (is_pp)
-		return SUCCESS;
-
-	return device->get_architecture(io_handle, &arch);
+	return SUCCESS;
 }
 
 int npu_connect_peripherals(void) { return device->connect_peripherals(io_handle); }
@@ -438,7 +453,7 @@ size_t npu_get_ddr_idx_from_phy(uint64_t phy_addr)
 
 uint64_t npu_get_nbuff_conf_val_from_phy(uint64_t phy_addr)
 {
-	if (arch != AIEML_V1C)
+	if (arch != AIEML_V1C && arch != AIEML_V2A)
 	{
 		/* Search only DDR banks (not memtiles) since NBUFF entries always hold DDR addresses. */
 		size_t ddr_idx = npu_get_ddr_idx_from_phy(phy_addr);
@@ -451,7 +466,7 @@ uint64_t npu_get_nbuff_conf_val_from_phy(uint64_t phy_addr)
 
 static uint64_t npu_get_nbuff_conf_val_from_idx_and_offset(uint8_t extmem_idx, uint64_t offset)
 {
-	if (arch != AIEML_V1C)
+	if (arch != AIEML_V1C && arch != AIEML_V2A)
 		return offset >> 6;
 
 	return npu_get_extmemBaseAddr(extmem_idx) + offset;
@@ -459,12 +474,7 @@ static uint64_t npu_get_nbuff_conf_val_from_idx_and_offset(uint8_t extmem_idx, u
 
 struct addr npu_get_addr_from_phy_addr(uint64_t phy_addr)
 {
-	struct addr addr;
-	// default in case of error
-	addr.ddr_vaddr      = NULL;
-	addr.offset         = 0;
-	addr.phy_addr       = 0;
-	addr.nbuff_conf_val = 0;
+	struct addr addr = { 0 };
 
 	for (size_t i = 0; i < npu_get_nbextmems(); i++)
 	{
@@ -500,7 +510,14 @@ int npu_get_ddr_idx_from_phy_addr(uint64_t phy_addr, uint8_t* idx)
 
 struct addr npu_get_addr_from_idx_and_offset(uint8_t extmem_idx, uint64_t offset)
 {
-	struct addr addr;
+	struct addr  addr  = { 0 };
+	const size_t count = npu_get_nbextmems();
+	if (extmem_idx >= count)
+	{
+		vart_ml_log_err_msg(
+		    DEVICE_BAD_DDR_INDEX, "External memory index %u exceeds memory count %zu.\n", extmem_idx, count);
+		return addr;
+	}
 	addr.ddr_vaddr = device->get_base_vaddr(io_handle, extmem_idx);
 	addr.offset    = offset;
 
@@ -522,7 +539,7 @@ uint64_t npu_get_phy_addr_from_snapshot_addr(uint64_t snap_addr)
 {
 	size_t phy_addr = snap_addr;
 
-	if (arch != AIEML_V1C)
+	if (arch != AIEML_V1C && arch != AIEML_V2A)
 	{
 		const size_t DDR_OFFSET = npu_get_extddroffset();
 		const size_t DDR_INDEX  = phy_addr / DDR_OFFSET;
@@ -543,12 +560,18 @@ int npu_allocate_memory(uint64_t size, uint32_t ddr, struct addr* addr)
 		                           ddr,
 		                           npu_get_nbddrs());
 
-	return device->ddr_allocate(io_handle, size, ddr, addr);
+	const int err = device->ddr_allocate(io_handle, size, ddr, addr);
+	if (err == SUCCESS)
+		addr->allocation_size = size;
+	return err;
 }
 
 int npu_allocate_sub(struct addr* parent_addr, uint64_t offset, uint64_t size, struct addr* addr)
 {
-	return device->ddr_allocate_sub(io_handle, parent_addr, offset, size, addr);
+	const int err = device->ddr_allocate_sub(io_handle, parent_addr, offset, size, addr);
+	if (err == SUCCESS)
+		addr->allocation_size = size;
+	return err;
 }
 
 void* npu_malloc(uint64_t size, uint8_t ddr)
@@ -571,6 +594,11 @@ void* npu_malloc_sub(void* parent_vaddr, size_t offset, size_t size)
 }
 
 void npu_free(void* user_ptr) { device->ddr_free(io_handle, user_ptr); }
+
+void* npu_import_dma_buf(int dma_fd, size_t size)
+{
+	return device->ddr_import_dma_buf(io_handle, dma_fd, size);
+}
 
 void npu_sync_buffer_to_device(void* buffer) { device->ddr_sync_to_device(io_handle, buffer); }
 
@@ -597,7 +625,7 @@ bool npu_is_embedded(void) { return connection_status != PCI; }
 int npu_get_mutex(uint64_t offset, uint32_t ip_idx)
 {
 	/* If architecture is NOT V1C, do nothing. */
-	if (arch != AIEML_V1C)
+	if (arch != AIEML_V1C && arch != AIEML_V2A)
 		return SUCCESS;
 
 	/* Attempt CTRLBus mutex acquisition */
@@ -611,7 +639,7 @@ int npu_get_mutex(uint64_t offset, uint32_t ip_idx)
 
 void npu_release_mutex(uint64_t offset, uint32_t ip_idx)
 {
-	if (arch != AIEML_V1C)
+	if (arch != AIEML_V1C && arch != AIEML_V2A)
 		return;
 
 	const uint32_t mutex_reg = 0;

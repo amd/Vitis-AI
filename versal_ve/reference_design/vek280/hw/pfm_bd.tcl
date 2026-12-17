@@ -1,3 +1,6 @@
+# ===========================================================
+# Copyright(C) 2025-2026 Advanced Micro Devices Inc.  All Rights Reserved.
+# ===========================================================
 
 ################################################################
 # This is a generated script based on design: bd
@@ -51,8 +54,8 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 
 set list_projs [get_projects -quiet]
 if { $list_projs eq "" } {
-   create_project project_1 myproj -part xcve2802-vsvh1760-2MP-e-S
-   set_property BOARD_PART xilinx.com:vek280:part0:1.2 [current_project]
+   create_project project_1 myproj -part $::env(CHIP_PART)
+   set_property BOARD_PART [get_board_parts $::env(BOARD_PART) -latest_file_version] [current_project]
 }
 
 

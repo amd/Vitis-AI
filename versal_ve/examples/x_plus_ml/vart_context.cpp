@@ -184,7 +184,7 @@ bool create_out_tensor_memory(
         ctx->model_info.out_tensors[i].meta.size_in_bytes, mem_index);
 
       npu_out_tensors_memory[j].push_back(make_shared<vart::Memory>(
-          vart::MemoryImplType::XRT, ctx->model_info.out_tensors[i].meta.size_in_bytes,
+          vart::MemoryImplType::XRT, ctx->model_info.out_tensors[i].meta.allocation_size_in_bytes,
           mem_index, ctx->device));
     }
   }

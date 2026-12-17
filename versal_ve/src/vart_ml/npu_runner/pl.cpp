@@ -65,8 +65,8 @@ int npu_set_pl_info(const npu_snapshot_t* snap, const std::string& tensor_name)
 
 int npu_set_pl_addr(const npu_snapshot_t* snap, const std::string& tensor_name, size_t batchno, void* v_addr)
 {
-	uint64_t pl_addr;
-	if ((pl_addr = npu_get_phy_addr_from_ddr_vaddr(v_addr)) == 0)
+	uint64_t pl_addr = v_addr ? npu_get_phy_addr_from_ddr_vaddr(v_addr) : 0;
+	if (pl_addr == 0)
 		pl_addr = snap->pl.at(tensor_name).pl_ddr_addrs[batchno].phy_addr;
 
 	if (snap->debug_show_IO_address)

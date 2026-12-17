@@ -144,7 +144,10 @@ std::string_view to_string(StatusCode value) noexcept;
  *   Status of the submitted job.
  * @var JobHandle::job_id
  *   Unique identifier for the job. A value of 0 is reserved as invalid;
- *   valid job IDs start from 1.
+ *   valid job IDs start from 1. IDs may be reused after the counter wraps,
+ *   but never while a job with that ID remains tracked. Discard handles after
+ *   their result is consumed or their callback completes. Handles must be used
+ *   with the runner that submitted the job.
  */
 struct JobHandle
 {
@@ -276,14 +279,14 @@ class Runner
 	virtual size_t get_num_output_tensors() const = 0;
 
 	/**
-	 * @brief Returns the device batch size.
+	 * @brief Returns the input batch size.
 	 *
-	 * The device batch size is the number of input/output sets the NPU processes
-	 * in a single inference call as a batch. This value determines the maximum
-	 * outer vector size accepted by execute() and execute_async().
+	 * @return The input batch size, equivalent to get_batch_size(TensorDirection::INPUT). Use
+	 * get_batch_size(TensorDirection::OUTPUT) for the output batch size, which can differ.
 	 *
-	 * @return The device batch size.
+	 * @deprecated Use get_batch_size(TensorDirection) instead.
 	 */
+	[[deprecated("Use get_batch_size(TensorDirection) instead")]]
 	virtual size_t get_batch_size() const = 0;
 
 	/**
@@ -334,13 +337,16 @@ class Runner
 	 *
 	 * @param inputs A constant reference to a vector of input NpuTensor objects,
 	 * vector dimensions: [batch][tensors]. The outer vector size must be between
-	 * 1 and get_batch_size() (inclusive). Each inner vector must contain one
+	 * 1 and get_batch_size(TensorDirection::INPUT) (inclusive). Each inner vector must contain one
 	 * NpuTensor per model input.
 	 * @param outputs A reference to a vector of NpuTensor objects where the
 	 * outputs will be stored, vector dimensions: [batch][tensors]. The outer
-	 * vector size must be between 1 and get_batch_size() (inclusive). Each inner
+	 * vector size must be between 1 and get_batch_size(TensorDirection::OUTPUT) (inclusive). Each inner
 	 * vector must contain one NpuTensor per model output.
 	 * @return A StatusCode indicating the success or failure of the execution.
+	 * @note Synchronous calls claim an available execution context and wait if all
+	 * contexts are occupied. Context ownership is shared with asynchronous workers.
+	 * @note Invalid collections return StatusCode::INVALID_INPUT or StatusCode::INVALID_OUTPUT.
 	 * @note Users should provide tensors in the same order as returned by
 	 * get_tensors_info().
 	 * @note Returns StatusCode::UNSUPPORTED if this operation is not supported.
@@ -359,20 +365,24 @@ class Runner
 	 *
 	 * @param inputs A constant reference to a vector of input tensors required
 	 * for the job, vector dimensions: [batch][tensors]. The outer vector size
-	 * must be between 1 and get_batch_size() (inclusive). Each inner vector must
+	 * must be between 1 and get_batch_size(TensorDirection::INPUT) (inclusive). Each inner vector must
 	 * contain one NpuTensor per model input.
 	 * @param outputs A reference to a vector where the output tensors will be
 	 * stored upon completion, vector dimensions: [batch][tensors]. The outer
-	 * vector size must be between 1 and get_batch_size() (inclusive). Each inner
+	 * vector size must be between 1 and get_batch_size(TensorDirection::OUTPUT) (inclusive). Each inner
 	 * vector must contain one NpuTensor per model output.
 	 * @return JobHandle A handle representing the asynchronous job.
 	 * @note Users should provide tensors in the same order as returned by
 	 * get_tensors_info(). inputs and outputs must remain valid until the job is completed.
 	 * @note If the returned JobHandle has status StatusCode::RESOURCE_UNAVAILABLE,
-	 * the submission failed because all internal execution slots are busy. This is
-	 * a transient condition; the application should retry the submission.
+	 * the submission failed because all internal execution slots are busy or the
+	 * runner is shutting down. Retry only while the runner remains available.
 	 * @note If the returned JobHandle has status StatusCode::UNSUPPORTED,
 	 * asynchronous execution is not supported.
+	 * @note Invalid collections are rejected with StatusCode::INVALID_INPUT or
+	 * StatusCode::INVALID_OUTPUT and job ID 0, without invoking a callback.
+	 * @note Submission allocation failures return StatusCode::OUT_OF_MEMORY. Other
+	 * submission exceptions return StatusCode::RUNTIME_ERROR. Failed submissions have job ID 0.
 	 * @see wait, execute
 	 */
 	virtual JobHandle execute_async(const std::vector<std::vector<NpuTensor>>& inputs,
@@ -394,6 +404,14 @@ class Runner
 	 * @return StatusCode The status of the wait operation. Returns
 	 * StatusCode::JOB_PENDING if the job has not yet completed (normal polling
 	 * outcome, not an error).
+	 * @note A completed result (success or execution failure) is consumed by wait(),
+	 * releasing the internal job slot. Subsequent waits return StatusCode::INVALID_JOB_ID.
+	 * StatusCode::JOB_PENDING retains the slot for a later wait.
+	 * @note Only one wait() call may be active per job. A competing call returns
+	 * StatusCode::RESOURCE_UNAVAILABLE without waiting for access to the job.
+	 * When an active call returns StatusCode::JOB_PENDING, another call may retry.
+	 * @note Jobs submitted with a nonempty callback must not be passed to wait().
+	 * Such calls return StatusCode::INVALID_JOB_ID without consuming the job.
 	 * @note Returns StatusCode::UNSUPPORTED if asynchronous execution is not
 	 * supported.
 	 * @see execute_async
@@ -410,6 +428,9 @@ class Runner
 	 *
 	 * @note The callback may be invoked from an internal worker thread, so users
 	 *       must ensure thread safety when accessing shared resources.
+	 * @note VAIML runner destruction drains accepted asynchronous jobs before
+	 *       releasing execution resources. A callback may release the last runner
+	 *       reference; destruction can invoke callbacks for remaining queued jobs.
 	 */
 	using ExecuteAsyncCallback = std::function<void(const JobHandle&)>;
 
@@ -426,22 +447,30 @@ class Runner
 	 *
 	 * @param inputs A constant reference to a vector of input tensors to be processed,
 	 * vector dimensions: [batch][tensors]. The outer vector size must be between
-	 * 1 and get_batch_size() (inclusive). Each inner vector must contain one
+	 * 1 and get_batch_size(TensorDirection::INPUT) (inclusive). Each inner vector must contain one
 	 * NpuTensor per model input.
 	 * @param outputs A reference to a vector where the output tensors will be
 	 * stored, vector dimensions: [batch][tensors]. The outer vector size must be
-	 * between 1 and get_batch_size() (inclusive). Each inner vector must contain
+	 * between 1 and get_batch_size(TensorDirection::OUTPUT) (inclusive). Each inner vector must contain
 	 * one NpuTensor per model output.
 	 * @param cb A callback function to be called when the asynchronous execution
-	 * is complete.
+	 * is complete. An empty callback uses the wait()-based completion path.
+	 * @note With a nonempty callback, internal job tracking is released automatically
+	 * before the callback is invoked. Use the completion status passed to the callback;
+	 * do not call wait() for this job. wait() returns StatusCode::INVALID_JOB_ID.
+	 * With an empty callback, the caller must use wait() to consume the completed result.
 	 * @return A JobHandle for the submitted asynchronous job.
 	 * @note Users should provide tensors in the same order as returned by
 	 * get_tensors_info(). inputs and outputs must be valid until the callback is invoked.
 	 * @note If the returned JobHandle has status StatusCode::RESOURCE_UNAVAILABLE,
-	 * the submission failed because all internal execution slots are busy. This is
-	 * a transient condition; the application should retry the submission.
+	 * the submission failed because all internal execution slots are busy or the
+	 * runner is shutting down. Retry only while the runner remains available.
 	 * @note If the returned JobHandle has status StatusCode::UNSUPPORTED,
 	 * asynchronous execution is not supported.
+	 * @note Invalid collections are rejected with StatusCode::INVALID_INPUT or
+	 * StatusCode::INVALID_OUTPUT and job ID 0, without invoking a callback.
+	 * @note Submission allocation failures return StatusCode::OUT_OF_MEMORY. Other
+	 * submission exceptions return StatusCode::RUNTIME_ERROR. Failed submissions have job ID 0.
 	 * @see wait, execute
 	 */
 	virtual JobHandle execute_async(const std::vector<std::vector<NpuTensor>>& inputs,
@@ -454,6 +483,7 @@ class Runner
 	 * This API allocates contiguous tensor memory backed by an XRT Buffer Object
 	 * (MemoryType::XRT_BO). The user should copy input data into the allocated
 	 * buffer before passing it to execute/execute_async.
+	 * The backing buffer uses info.allocation_size_in_bytes, including hardware padding.
 	 *
 	 * @param info     The metadata associated with the tensor.
 	 * @return NpuTensor The allocated NPU tensor.
@@ -499,7 +529,8 @@ class Runner
 	 * **Requirements:**
 	 * - Sub-tensors can only be created from parent tensors allocated via `allocate_npu_tensor`.
 	 * - The parent tensor must be large enough to contain the sub-tensor at the specified offset.
-	 * - The offset and size in `info` must not exceed the parent tensor's buffer bounds.
+	 * - The offset and `info.allocation_size_in_bytes` must not exceed the parent's
+	 * `allocation_size_in_bytes` buffer bounds.
 	 * - Sub-tensors cannot be created from other sub-tensors (only one level of nesting is supported).
 	 *
 	 * **Memory Management:**

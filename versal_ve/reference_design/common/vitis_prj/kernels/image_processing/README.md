@@ -6,15 +6,13 @@ If required, user can also build the kernel from sources, by following steps.
 
 Source the required tools:
 ```
-source <path-to-installed-Petalinux-v2025.1>/settings.sh
-source <path-to-installed-Vits-2025.1.1>/settings64.sh
+source <path-to-installed-Vitis-2026.1>/settings64.sh
 ```
 Make sure the Vitis platform is ready to integrate the kernel.
 ### If platform is not available, build the Vitis platformi
 
 cd ../../vek280_platform
-make all BSP_PATH=<BSP file Path>
-Example: make all BSP_PATH=/proj/xilinx-vek280-xsct-v2025.1-final.bsp
+make all
 
 ### Usage
 ```

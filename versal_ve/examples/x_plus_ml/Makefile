@@ -1,3 +1,7 @@
+# ===========================================================
+# Copyright(C) 2025-2026 Advanced Micro Devices Inc.  All Rights Reserved.
+# ===========================================================
+
 .DEFAULT_GOAL:=all
 
 check_dependencies:
@@ -17,7 +21,6 @@ LDFLAGS+= `pkg-config --libs vart-x`
 LDFLAGS+= `pkg-config --libs opencv4`
 LDFLAGS+= `pkg-config --libs xrt`
 LDFLAGS+= `pkg-config --libs vartml-sw`
-LDFLAGS+= -lvvascore_logger-1.0
 LDFLAGS+= `pkg-config --libs vvas-core`
 
 SRCS:= x_plus_ml_app.cpp video_frame_pool.cpp video_input_output.cpp vart_context.cpp pre_process.cpp inference.cpp post_process.cpp postprocess/vvas_postprocess_bridge.cpp

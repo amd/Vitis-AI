@@ -104,6 +104,10 @@ enum class MemoryLayout
 	NHWC8,     ///< Model batch, Height, Width, Channel groups of 8.
 	NC4HW4,    ///< Model batch, Channels / 4, Height, Width, Channel groups of 4.
 	NC8HW8,    ///< Model batch, Channels / 8, Height, Width, Channel groups of 8.
+	NCHWC4,    ///< Model batch, Channels / 4, Height, Width, Channel groups of 4.
+	NCHWC8,    ///< Model batch, Channels / 8, Height, Width, Channel groups of 8.
+	NCC4HW,    ///< Model batch, Channels / 4, Channel groups of 4, Height, Width.
+	NCC8HW,    ///< Model batch, Channels / 8, Channel groups of 8, Height, Width.
 	HCWNC4,    ///< Height, Channels / 4, Width, N = 1, Channel groups of 4.
 	HCWNC8,    ///< Height, Channels / 8, Width, N = 1, Channel groups of 8.
 	HCWNC16,   ///< Height, Channels / 16, Width, N = 1, Channel groups of 16.
@@ -207,7 +211,12 @@ std::string_view to_string(TensorType value) noexcept;
  *   Number of elements in the tensor.
  *
  * @var NpuTensorInfo::size_in_bytes
- *   Size of the tensor data in bytes.
+ *   Logical tensor data size in bytes: size multiplied by the data type size,
+ * excluding padding.
+ *
+ * @var NpuTensorInfo::allocation_size_in_bytes
+ *   Backing-buffer size in bytes, including hardware padding. Use this field
+ * when allocating tensor buffers.
  *
  * @var NpuTensorInfo::shape
  *   Dimensions of the tensor.
@@ -226,8 +235,9 @@ struct NpuTensorInfo
 	TensorType            tensor_type   = TensorType::HW;
 	MemoryLayout          memory_layout = MemoryLayout::UNKNOWN;
 	std::vector<uint32_t> memory_layout_order;
-	size_t                size          = 0;
-	size_t                size_in_bytes = 0;
+	size_t                size                     = 0;
+	size_t                size_in_bytes            = 0;
+	size_t                allocation_size_in_bytes = 0;
 	std::vector<uint32_t> shape;
 	std::vector<uint32_t> strides;
 
@@ -245,6 +255,12 @@ struct NpuTensorInfo
  * The user is responsible for keeping the buffer valid for the lifetime of the NpuTensor. When obtained via
  * Runner::allocate_npu_tensor, the buffer is managed internally and released automatically when the
  * NpuTensor (and any derived sub-tensors) are destroyed.
+ * For MemoryType::DMA_FD, pass a pointer to an integer file descriptor. The integer is copied;
+ * the descriptor is borrowed and must remain open while the tensor is in use. The tensor owns
+ * an XRT import of that buffer.
+ * User-supplied buffers must have at least NpuTensorInfo::allocation_size_in_bytes bytes.
+ * Use NpuTensorInfo::size_in_bytes for the logical data size and respect the tensor strides when accessing
+ * data.
  *
  * NpuTensor is copyable; copies are shallow and share the same underlying buffer via reference counting.
  * Moving an NpuTensor transfers ownership of the internal reference without a copy.
@@ -260,6 +276,7 @@ class NpuTensor
 	 * @param info      Tensor metadata (NpuTensorInfo).
 	 * @param buffer    Pointer to the user buffer containing the tensor data.
 	 *                  The buffer must remain valid for the lifetime of the NpuTensor object.
+	 *                  For DMA_FD, pass a pointer to an int; the descriptor must remain open.
 	 * @param mem_type  Specifies the memory type of the buffer.
 	 *
 	 * @note The NpuTensor does not take ownership of the buffer.
@@ -322,7 +339,7 @@ class NpuTensor
 	 * @return void*   Pointer to the virtual address of the buffer, or nullptr if
 	 * no buffer is available or if the tensor was constructed with a const buffer.
 	 *
-	 * @note Virtual address retrieval is not supported for MemoryType::DMA_FD.
+	 * @note For MemoryType::DMA_FD, returns the mapping of the imported XRT BO.
 	 * @note Returns nullptr for tensors constructed with const void* buffer.
 	 */
 	void* get_virtual_address();
@@ -335,7 +352,7 @@ class NpuTensor
 	 * @return const void*   Pointer to the virtual address of the buffer, or nullptr if
 	 * no buffer is available.
 	 *
-	 * @note Virtual address retrieval is not supported for MemoryType::DMA_FD.
+	 * @note For MemoryType::DMA_FD, returns the mapping of the imported XRT BO.
 	 */
 	const void* get_virtual_address() const;
 
@@ -345,7 +362,7 @@ class NpuTensor
 	 * @return uint64_t   Physical address of the buffer if applicable, 0
 	 * otherwise.
 	 *
-	 * @note Physical address retrieval is only supported for MemoryType::XRT_BO.
+	 * @note Physical address retrieval is supported for MemoryType::XRT_BO and MemoryType::DMA_FD.
 	 */
 	uint64_t get_physical_address() const;
 
@@ -379,7 +396,8 @@ class NpuTensor
 	 * @note The Runner syncs buffers internally during execute/execute_async.
 	 * This API gives the user explicit control to sync an NpuTensor's buffer
 	 * outside of the inference path.
-	 * @note Supported only for NpuTensors allocated using vart::Runner::allocate_npu_tensor.
+	 * @note Supported for runner-allocated tensors and wrapped MemoryType::DMA_FD tensors.
+	 * Other wrapped memory types remain unsupported by this method.
 	 * @see allocate_npu_tensor
 	 */
 	void sync_buffer() const;
@@ -394,6 +412,7 @@ class NpuTensor
 	 * @note Supported for MemoryType::XRT_BO and MemoryType::DMA_FD only.
 	 * For MemoryType::XRT_BO (including runner-allocated tensors), this exports
 	 * the underlying buffer and returns a new dma-buf file descriptor.
+	 * For MemoryType::DMA_FD, returns the original borrowed descriptor without duplicating it.
 	 * For all other memory types, this method returns -1.
 	 */
 	int export_buffer() const;

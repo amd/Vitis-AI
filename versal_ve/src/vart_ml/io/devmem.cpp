@@ -16,13 +16,17 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <assert.h>
 #include <cstdint>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
@@ -58,7 +62,7 @@ static bool       is_arch_set         = false;
 
 typedef struct
 {
-	volatile void* base_vaddr;
+	volatile void* base_vaddr = nullptr;
 	size_t         phy_addr;
 	size_t         size;
 } mem_desc;
@@ -76,13 +80,18 @@ typedef struct
 {
 	size_t   ddr_idx;
 	uint64_t offset;
+	uint64_t allocation_offset;
+	size_t   references = 1;
 } ddr_coordinates;
 
 typedef struct
 {
 	uint64_t pid;
 	uint64_t phy_addr;
-	uint32_t size;
+	uint64_t size = 0;
+	uint64_t requested_size;
+	// Parent reservations count the allocation and every live view.
+	size_t allocation_references = 0;
 } ddr_block;
 
 typedef struct
@@ -106,14 +115,17 @@ static int get_devicetree_node_reg_cells(std::string path, std::uint64_t& addr, 
 {
 	std::ifstream file(path + "/reg", std::ios::binary);
 	if (!file)
-		throw std::runtime_error("open failed: " + path);
+		return vart_ml_log_err_msg(FILE_ACCESS_OPEN_FAILURE, "Failed to open %s/reg.\n", path.c_str());
 
 	std::vector<std::uint8_t> reg_buffer((std::istreambuf_iterator<char>(file)),
 	                                     std::istreambuf_iterator<char>());
 	file.close();
 
 	if (reg_buffer.size() != 16)
-		throw std::runtime_error("Unexpected reg size: " + std::to_string(reg_buffer.size()));
+		return vart_ml_log_err_msg(DEVICE_ARG_NOT_FOUND_IN_DEV_TREE,
+		                           "Unexpected reg size in %s/reg: %zu bytes.\n",
+		                           path.c_str(),
+		                           reg_buffer.size());
 
 	// Interpret as 2 address cells + 2 size cells (common on ARM64 buses)
 	addr = (std::uint64_t(get_cell(reg_buffer, 0)) << 32) | get_cell(reg_buffer, 4);
@@ -182,7 +194,12 @@ static int get_devicetree_npu_dev_node_attributes(DEVMEMHandle* devmem_handle)
 	else
 		prefix += "_zynqmp";
 
-	for (const auto& entry : std::filesystem::directory_iterator(symbolpath))
+	std::error_code                           fs_error;
+	const std::filesystem::directory_iterator symbols(symbolpath, fs_error);
+	if (fs_error)
+		return vart_ml_log_err_msg(DEVICE_ARG_NOT_FOUND_IN_DEV_TREE, "Cannot read %s.\n", symbolpath.c_str());
+
+	for (const auto& entry : symbols)
 		if (starts_with(entry.path().filename().string(), prefix))
 		{
 			const auto filename  = entry.path().filename().string();
@@ -213,10 +230,14 @@ static int get_devicetree_npu_dev_node_attributes(DEVMEMHandle* devmem_handle)
 				/* Extract referenced file from symbol */
 				std::ifstream file(entry.path());
 				std::string   line;
-				std::getline(file, line);
+				if (!std::getline(file, line) || line.empty() || line.front() != '/')
+					return vart_ml_log_err_msg(DEVICE_ARG_NOT_FOUND_IN_DEV_TREE,
+					                           "Invalid device tree symbol %s.\n",
+					                           filename.c_str());
 
 				/* Remove trailing null terminator character */
-				line.pop_back();
+				if (line.back() == '\0')
+					line.pop_back();
 
 				dev_nodes[filename] = devpath + line;
 			}
@@ -225,7 +246,7 @@ static int get_devicetree_npu_dev_node_attributes(DEVMEMHandle* devmem_handle)
 	/* Open file and extract dev node address and size */
 	for (const auto& [filename, path] : dev_nodes)
 	{
-		if (ends_with(path, "noc"))
+		if (ends_with(filename, "_noc"))
 		{
 			int err =
 			    get_devicetree_node_reg_cells(path, devmem_handle->noc.phy_addr, devmem_handle->noc.size);
@@ -234,7 +255,7 @@ static int get_devicetree_npu_dev_node_attributes(DEVMEMHandle* devmem_handle)
 		}
 		else
 		{
-			ip_handle ip;
+			ip_handle ip{};
 			ip.kernel_name = filename;
 			int err        = get_devicetree_node_reg_cells(path, ip.ctrlbus.phy_addr, ip.ctrlbus.size);
 			if (err)
@@ -272,7 +293,12 @@ static int get_devicetree_ddr_attributes(DEVMEMHandle* devmem_handle)
 		suffix += "zynqmp@0";
 
 	/* Look for DDR nodes in device tree */
-	for (const auto& entry : std::filesystem::directory_iterator(ddrpath))
+	std::error_code                           fs_error;
+	const std::filesystem::directory_iterator reserved_memory(ddrpath, fs_error);
+	if (fs_error)
+		return vart_ml_log_err_msg(DEVICE_ARG_NOT_FOUND_IN_DEV_TREE, "Cannot read %s.\n", ddrpath.c_str());
+
+	for (const auto& entry : reserved_memory)
 	{
 		const std::string filename = entry.path().filename().string();
 
@@ -284,6 +310,16 @@ static int get_devicetree_ddr_attributes(DEVMEMHandle* devmem_handle)
 	if (ddr_nodes.empty())
 		return vart_ml_log_err_msg(vart_ml_error::DEVICE_BAD_DDR_INDEX,
 		                           "No DDR node found in device tree.\n");
+	if (ddr_nodes.size() > MAXDDRS)
+		return vart_ml_log_err_msg(DEVICE_BAD_DDR_INDEX, "Too many DDR nodes (%zu).\n", ddr_nodes.size());
+
+	// Filesystem iteration order is unspecified; preserve the numeric DDR order.
+	std::sort(ddr_nodes.begin(), ddr_nodes.end(), [&](const std::string& lhs, const std::string& rhs) {
+		const auto lhs_name = std::filesystem::path(lhs).filename().string();
+		const auto rhs_name = std::filesystem::path(rhs).filename().string();
+		return parse_uint(lhs_name.substr(prefix.size()), 10)
+		       < parse_uint(rhs_name.substr(prefix.size()), 10);
+	});
 
 	/* Read ddr attributes from reg file */
 	for (auto& path : ddr_nodes)
@@ -302,7 +338,7 @@ static int get_devicetree_ddr_attributes(DEVMEMHandle* devmem_handle)
 
 int create_ip_context(void** handle)
 {
-	DEVMEMHandle* devmem_handle = new DEVMEMHandle;
+	auto devmem_handle = std::make_unique<DEVMEMHandle>();
 
 	vart_ml_log(LOG_WARN,
 	            "Warning: when using PS DDR for VART ML, using /dev/mem will result in memory corruption "
@@ -313,11 +349,11 @@ int create_ip_context(void** handle)
 	if (err)
 		return err;
 
-	err = get_devicetree_npu_dev_node_attributes(devmem_handle);
+	err = get_devicetree_npu_dev_node_attributes(devmem_handle.get());
 	if (err)
 		return err;
 
-	err = get_devicetree_ddr_attributes(devmem_handle);
+	err = get_devicetree_ddr_attributes(devmem_handle.get());
 	if (err)
 		return err;
 
@@ -326,30 +362,27 @@ int create_ip_context(void** handle)
 
 	for (auto& ip : devmem_handle->ip)
 	{
-		ip.ctrlbus.base_vaddr = (volatile void*)mmap(
-		    NULL, ip.ctrlbus.size, PROT_READ | PROT_WRITE, MAP_SHARED, npufd, ip.ctrlbus.phy_addr);
-		if (ip.ctrlbus.base_vaddr == MAP_FAILED)
+		void* base =
+		    mmap(NULL, ip.ctrlbus.size, PROT_READ | PROT_WRITE, MAP_SHARED, npufd, ip.ctrlbus.phy_addr);
+		if (base == MAP_FAILED)
 		{
 			err = vart_ml_log_err_msg(SYSTEM_ERROR_MMAP_FAILURE, "Failed to mmap ctrlbus.\n");
-			goto cleanup;
+			destroy_ip_context(devmem_handle.release());
+			return err;
 		}
 
-		ip.timestamp     = ((uint32_t*)(ip.ctrlbus.base_vaddr))[0];
-		ip.connect_count = 0;
+		ip.ctrlbus.base_vaddr = base;
+		ip.timestamp          = static_cast<uint32_t*>(base)[0];
 	}
 
-	*handle = devmem_handle;
+	*handle = devmem_handle.release();
 
 	return vart_ml_error::SUCCESS;
-
-cleanup:
-	close(npufd);
-	return err;
 }
 
 static int disconnect_ip_helper(ip_handle& ip)
 {
-	if (munmap((void*)ip.ctrlbus.base_vaddr, ip.ctrlbus.size))
+	if (ip.ctrlbus.base_vaddr && munmap((void*)ip.ctrlbus.base_vaddr, ip.ctrlbus.size))
 		return vart_ml_log_err_msg(vart_ml_error::SYSTEM_ERROR_UNMAP_FAILURE, "munmap CtrlBus.\n");
 
 	return vart_ml_error::SUCCESS;
@@ -357,6 +390,8 @@ static int disconnect_ip_helper(ip_handle& ip)
 
 int disconnect_ip(void* handle, uint32_t ip_idx)
 {
+	std::lock_guard<std::mutex> disconnect_ip_mutex_lock(devmem_mutex);
+
 	uint32_t nb_ip = get_nb_ip(handle);
 	if (ip_idx >= nb_ip)
 		return vart_ml_log_err_msg(vart_ml_error::CONFIG_UNEXPECTED_ARG_VALUE,
@@ -425,8 +460,39 @@ static int parse_ip_fpga_info(void* handle, uint32_t ip_idx)
 	return vart_ml_error::SUCCESS;
 }
 
+// Caller holds devmem_mutex; the control bus is mapped during context creation.
+static void
+set_ddr_base_address(void* handle, uint32_t ip_idx, const std::vector<mem_desc>& ddr, uint32_t mctrl_ddr_id)
+{
+	for (size_t i = 0; i < ddr.size(); ++i)
+	{
+		const uint64_t mem_base = ddr[i].phy_addr;
+		const uint32_t low_offset =
+		    (l_arch == FpgaArchitecture::V2) ? VERSAL_BASE_MEM_OFFSET_V2(i) : VERSAL_BASE_MEM_OFFSET_V1C(i);
+		const uint32_t high_offset = low_offset + sizeof(uint32_t);
+
+		write_register(handle, low_offset, static_cast<uint32_t>(mem_base), ip_idx);
+		write_register(handle, high_offset, static_cast<uint32_t>(mem_base >> 32), ip_idx);
+	}
+
+	// V2 has no master-control DDR ID register.
+	if (l_arch != FpgaArchitecture::AIEML_V1C)
+		return;
+
+	write_register(handle, MCTRL_DDR_ID_V1C, mctrl_ddr_id, ip_idx);
+}
+
 int connect_ip(void* handle, uint32_t ip_idx)
 {
+	std::lock_guard<std::mutex> connect_ip_mutex_lock(devmem_mutex);
+
+	const uint32_t nb_ip = get_nb_ip(handle);
+	if (ip_idx >= nb_ip)
+		return vart_ml_log_err_msg(vart_ml_error::CONFIG_UNEXPECTED_ARG_VALUE,
+		                           "IP index (%u) exceeds IP count (%u)\n",
+		                           ip_idx,
+		                           nb_ip);
+
 	auto& ip = ((DEVMEMHandle*)handle)->ip[ip_idx];
 
 	if (ip.fpga_info.empty())
@@ -434,6 +500,22 @@ int connect_ip(void* handle, uint32_t ip_idx)
 		int err = parse_ip_fpga_info(handle, ip_idx);
 		if (err)
 			return err;
+	}
+
+	if (ip.connect_count == 0 && is_peripheral_ready
+	    && (l_arch == FpgaArchitecture::V2 || l_arch == FpgaArchitecture::AIEML_V1C))
+	{
+		uint32_t mctrl_ddr_id = 0;
+		if (l_arch == FpgaArchitecture::AIEML_V1C)
+		{
+			const int err =
+			    get_fpga_info_uint32(ip.fpga_info,
+			                         "externalMemoryOrganization.genericMemorySectionId.externalMemory",
+			                         mctrl_ddr_id);
+			if (err)
+				return err;
+		}
+		set_ddr_base_address(handle, ip_idx, ((DEVMEMHandle*)handle)->ddr, mctrl_ddr_id);
 	}
 
 	ip.connect_count++;
@@ -445,33 +527,47 @@ int connect_peripherals(void* handle)
 {
 	DEVMEMHandle* devmem_handle = (DEVMEMHandle*)handle;
 
-	// Mmap resources (ddr, noc, memtile) if not yet done.
+	std::lock_guard<std::mutex> connect_peripherals_mutex_lock(devmem_mutex);
+
+	// Mmap DDR and NOC if not yet done.
 	if (!is_peripheral_ready)
 	{
-		for (size_t i = 0; i < devmem_handle->ddr.size(); i++)
+		if (l_family == VERSAL && devmem_handle->noc.size == 0)
+			return vart_ml_log_err_msg(DEVICE_ARG_NOT_FOUND_IN_DEV_TREE, "Missing NOC region.\n");
+
+		auto ddr = devmem_handle->ddr;
+		int  err = vart_ml_error::SUCCESS;
+		for (size_t i = 0; i < ddr.size(); i++)
 		{
-			devmem_handle->ddr[i].base_vaddr = (volatile void*)mmap(NULL,
-			                                                        devmem_handle->ddr[i].size,
-			                                                        PROT_READ | PROT_WRITE,
-			                                                        MAP_SHARED,
-			                                                        npufd,
-			                                                        devmem_handle->ddr[i].phy_addr);
-			if (devmem_handle->ddr[i].base_vaddr == MAP_FAILED)
-				return vart_ml_log_err_msg(SYSTEM_ERROR_MMAP_FAILURE, "Failed to mmap DDR %zu.\n", i);
+			auto& region = ddr[i];
+			void* base = mmap(NULL, region.size, PROT_READ | PROT_WRITE, MAP_SHARED, npufd, region.phy_addr);
+			if (base == MAP_FAILED)
+			{
+				err = vart_ml_log_err_msg(SYSTEM_ERROR_MMAP_FAILURE, "Failed to mmap DDR %zu.\n", i);
+				break;
+			}
+			region.base_vaddr = base;
 		}
 
-		if (l_family == VERSAL)
+		if (!err && l_family == VERSAL)
 		{
-			devmem_handle->noc.base_vaddr = (volatile void*)mmap(NULL,
-			                                                     devmem_handle->noc.size,
-			                                                     PROT_READ | PROT_WRITE,
-			                                                     MAP_SHARED,
-			                                                     npufd,
-			                                                     devmem_handle->noc.phy_addr);
-			if (devmem_handle->noc.base_vaddr == MAP_FAILED)
-				return vart_ml_log_err_msg(SYSTEM_ERROR_MMAP_FAILURE, "Failed to mmap NOC.\n");
+			auto& noc  = devmem_handle->noc;
+			void* base = mmap(NULL, noc.size, PROT_READ | PROT_WRITE, MAP_SHARED, npufd, noc.phy_addr);
+			if (base == MAP_FAILED)
+				err = vart_ml_log_err_msg(SYSTEM_ERROR_MMAP_FAILURE, "Failed to mmap NOC.\n");
+			else
+				noc.base_vaddr = base;
 		}
 
+		if (err)
+		{
+			for (const auto& region : ddr)
+				if (region.base_vaddr && munmap((void*)region.base_vaddr, region.size))
+					vart_ml_log_err_msg(SYSTEM_ERROR_UNMAP_FAILURE, "munmap VART ML DDR.\n");
+			return err;
+		}
+
+		devmem_handle->ddr  = std::move(ddr);
 		is_peripheral_ready = true;
 	}
 
@@ -562,55 +658,104 @@ void write_register(void* handle, uint32_t offset, uint32_t data, uint32_t ip_id
 	((uint32_t*)(devmem_handle->ip[ip_idx].ctrlbus.base_vaddr))[offset] = data;
 }
 
-/* VART ML's DDR doesn't like accesses that are not self-aligned. Normal PS DDR
- * accesses don't have this constraint, which is why memcpy will sometimes
- * use 64-bit transfers on offsets that are not aligned to 64 bits.
- */
-int read_ddr(void* handle, struct addr addr, uint8_t* buf, uint32_t size)
+static size_t ddr_mapping_remaining(const DEVMEMHandle& handle, const void* ptr)
 {
-	/* Memory access needs to be 64 bytes aligned */
-	size_t r = size % 64;
-	if (r != 0)
+	const auto address = reinterpret_cast<uintptr_t>(ptr);
+	for (const auto& region : handle.ddr)
 	{
-		uint8_t tmp[64];
-		if (size - r > 0)
+		const auto start = reinterpret_cast<uintptr_t>(region.base_vaddr);
+		if (address >= start && address - start < region.size)
+			return region.size - (address - start);
+	}
+	return 0;
+}
+
+static bool
+valid_ddr_transfer(const DEVMEMHandle* handle, const struct addr& addr, const void* buf, uint32_t size)
+{
+	if (!handle || !is_peripheral_ready || !addr.ddr_vaddr || !buf)
+		return false;
+
+	uint64_t remaining = ddr_mapping_remaining(*handle, addr.ddr_vaddr);
+	if (addr.allocation_size != 0)
+		remaining = std::min(remaining, addr.allocation_size);
+	if (addr.offset > remaining || size > remaining - addr.offset)
+		return false;
+
+	// The caller's buffer can itself be in a mapped DDR bank.
+	const size_t buf_remaining = ddr_mapping_remaining(*handle, buf);
+	return buf_remaining == 0 || size <= buf_remaining;
+}
+
+static void copy_ddr_bytes(uint8_t* dst, const uint8_t* src, size_t size)
+{
+	constexpr size_t        line_size = 64;
+	volatile uint8_t*       byte_dst  = dst;
+	const volatile uint8_t* byte_src  = src;
+	const auto              dst_addr  = reinterpret_cast<uintptr_t>(dst);
+	const auto              src_addr  = reinterpret_cast<uintptr_t>(src);
+
+	if (dst_addr > src_addr && dst_addr - src_addr < size)
+	{
+		// Copy overlapping DDR ranges backwards before overwriting unread bytes.
+		for (size_t i = size; i != 0; --i)
+			byte_dst[i - 1] = byte_src[i - 1];
+		return;
+	}
+
+	size_t       copied = 0;
+	const size_t offset = dst_addr % line_size;
+	if (src_addr % line_size == offset && std::max(dst_addr, src_addr) - std::min(dst_addr, src_addr) >= size)
+	{
+		// A full-line copy is safe once both endpoints reach a line boundary.
+		const size_t head = std::min((line_size - offset) % line_size, size);
+		for (; copied < head; ++copied)
+			byte_dst[copied] = byte_src[copied];
+
+		const size_t bulk = (size - head) / line_size * line_size;
+		if (bulk != 0)
 		{
-			/* Buf and offset are not aligned, can't use memcpy */
-			if ((size_t)buf % sizeof(uint64_t) != 0)
-				for (size_t i = 0; i < size; i++)
-					buf[i] = ((uint8_t*)addr.ddr_vaddr)[addr.offset + i];
-			else
-			{
-				memcpy(buf, (uint8_t*)addr.ddr_vaddr + addr.offset, size - r);
-				memcpy(tmp, (uint8_t*)addr.ddr_vaddr + addr.offset + size - r, 64);
-				if (get_phy_addr(handle, (void*)buf))
-					memcpy(buf + size - r, tmp, 64);
-				else
-					memcpy(buf + size - r, tmp, r);
-			}
-		}
-		else
-		{
-			memcpy(tmp, (uint8_t*)addr.ddr_vaddr + addr.offset - (addr.offset % 64), 64);
-			memcpy(buf, tmp + (addr.offset % 64), r);
+			std::memcpy(dst + head, src + head, bulk);
+			copied += bulk;
 		}
 	}
-	else
-		memcpy(buf, (uint8_t*)addr.ddr_vaddr + addr.offset, size);
 
+	// Either endpoint can be mapped DDR. Keep the remaining accesses byte-wide.
+	for (; copied < size; ++copied)
+		byte_dst[copied] = byte_src[copied];
+}
+
+int read_ddr(void* handle, struct addr addr, uint8_t* buf, uint32_t size)
+{
+	if (size == 0)
+		return vart_ml_error::SUCCESS;
+
+	std::lock_guard lock(devmem_mutex);
+	if (!valid_ddr_transfer(static_cast<const DEVMEMHandle*>(handle), addr, buf, size))
+		return vart_ml_log_err_msg(vart_ml_error::DEVICE_DDR_RW_FAILURE,
+		                           "Invalid devmem read: base %p, offset %llu, size %u.\n",
+		                           addr.ddr_vaddr,
+		                           static_cast<unsigned long long>(addr.offset),
+		                           size);
+
+	copy_ddr_bytes(buf, static_cast<const uint8_t*>(addr.ddr_vaddr) + addr.offset, size);
 	return vart_ml_error::SUCCESS;
 }
 
 int write_ddr(void* handle, struct addr addr, const uint8_t* buf, uint32_t size)
 {
-	(void)handle;
-	/* Memory access needs to be 64 bytes aligned */
-	size_t r = size % 64;
-	if (r != 0 && size > 64)
-		memcpy((uint8_t*)addr.ddr_vaddr + addr.offset, buf, size - r + 64);
-	else
-		memcpy((uint8_t*)addr.ddr_vaddr + addr.offset, buf, size);
+	if (size == 0)
+		return vart_ml_error::SUCCESS;
 
+	std::lock_guard lock(devmem_mutex);
+	if (!valid_ddr_transfer(static_cast<const DEVMEMHandle*>(handle), addr, buf, size))
+		return vart_ml_log_err_msg(vart_ml_error::DEVICE_DDR_RW_FAILURE,
+		                           "Invalid devmem write: base %p, offset %llu, size %u.\n",
+		                           addr.ddr_vaddr,
+		                           static_cast<unsigned long long>(addr.offset),
+		                           size);
+
+	copy_ddr_bytes(static_cast<uint8_t*>(addr.ddr_vaddr) + addr.offset, buf, size);
 	return vart_ml_error::SUCCESS;
 }
 
@@ -618,7 +763,7 @@ void read_noc(void* handle, uint64_t offset, uint32_t* buf, uint32_t wordsize)
 {
 	DEVMEMHandle* devmem_handle = (DEVMEMHandle*)handle;
 
-	uint32_t* src = (uint32_t*)(devmem_handle->noc.base_vaddr) + offset;
+	uint32_t* src = (uint32_t*)((uint8_t*)devmem_handle->noc.base_vaddr + offset);
 	for (size_t i = 0; i < wordsize; i++)
 		*buf++ = *src++;
 }
@@ -627,14 +772,15 @@ void write_noc(void* handle, uint64_t offset, const uint32_t* buf, uint32_t word
 {
 	DEVMEMHandle* devmem_handle = (DEVMEMHandle*)handle;
 
-	uint32_t* dest = (uint32_t*)(devmem_handle->noc.base_vaddr) + offset;
+	uint32_t* dest = (uint32_t*)((uint8_t*)devmem_handle->noc.base_vaddr + offset);
 	for (size_t i = 0; i < wordsize; i++)
 		*dest++ = *buf++;
 }
 
 uint64_t get_phy_addr(void* handle, void* ddr_vaddr)
 {
-	DEVMEMHandle* devmem_handle = (DEVMEMHandle*)handle;
+	std::lock_guard<std::mutex> lock(devmem_mutex);
+	DEVMEMHandle*               devmem_handle = (DEVMEMHandle*)handle;
 
 	std::map<void*, ddr_coordinates>::iterator local_ddr_itr = devmem_handle->local_ddr_map.find(ddr_vaddr);
 
@@ -708,10 +854,14 @@ int ddr_allocate(void* handle, uint64_t size, uint32_t ddr, struct addr* addr)
 	return vart_ml_error::SUCCESS;
 }
 
+static void*
+ddr_malloc_sub_impl(void* handle, void* parent_vaddr, size_t offset, size_t size, uint64_t parent_limit);
+
 int
 ddr_allocate_sub(void* handle, struct addr* parent_addr, uint64_t offset, uint64_t size, struct addr* addr)
 {
-	addr->ddr_vaddr      = ddr_malloc_sub(handle, parent_addr->ddr_vaddr, offset, size);
+	addr->ddr_vaddr =
+	    ddr_malloc_sub_impl(handle, parent_addr->ddr_vaddr, offset, size, parent_addr->allocation_size);
 	addr->offset         = 0;
 	addr->nbuff_conf_val = 0;
 
@@ -733,16 +883,29 @@ ddr_allocate_sub(void* handle, struct addr* parent_addr, uint64_t offset, uint64
 // or UINT64_MAX if none found.
 static uint64_t ddr_find_free_offset(DEVMEMHandle* devmem_handle, size_t ddrIdx, size_t size)
 {
-	uint64_t candidate = 0;
+	const uint64_t ddr_size  = get_extmemlen(devmem_handle, ddrIdx);
+	uint64_t       candidate = 0;
 
 	for (const auto& entry : devmem_handle->ddr_map[ddrIdx])
 	{
-		if (candidate + size <= entry.first)
+		// Views are covered by their parent reservation.
+		if (entry.second.allocation_references == 0)
+			continue;
+
+		// Validate the recorded range before adding its offset and size.
+		if (entry.first > ddr_size || entry.second.size > ddr_size - entry.first)
+			return UINT64_MAX;
+
+		if (candidate <= entry.first && size <= entry.first - candidate)
 			return candidate;
-		candidate = entry.first + entry.second.size;
+
+		// Advance past the owning allocation.
+		const uint64_t end = entry.first + entry.second.size;
+		if (end > candidate)
+			candidate = end;
 	}
 
-	if (candidate + size <= get_extmemlen(devmem_handle, ddrIdx))
+	if (candidate <= ddr_size && size <= ddr_size - candidate)
 		return candidate;
 
 	return UINT64_MAX;
@@ -754,7 +917,16 @@ void* ddr_malloc(void* handle, size_t ddrIdx, size_t size)
 
 	std::lock_guard<std::mutex> malloc_mutex_lock(devmem_mutex);
 
-	uint64_t offset = ddr_find_free_offset(devmem_handle, ddrIdx, size);
+	constexpr size_t alignment = 256;
+	if (size == 0 || size > std::numeric_limits<size_t>::max() - (alignment - 1))
+	{
+		vart_ml_log(LOG_ERR, "Invalid DDR allocation size: %zu bytes.\n", size);
+		return NULL;
+	}
+
+	// Reserve the same aligned size in the gap scan and allocation record.
+	const size_t aligned_size = (size + alignment - 1) & ~(alignment - 1);
+	uint64_t     offset       = ddr_find_free_offset(devmem_handle, ddrIdx, aligned_size);
 
 	if (offset == UINT64_MAX)
 	{
@@ -769,16 +941,19 @@ void* ddr_malloc(void* handle, size_t ddrIdx, size_t size)
 
 	ddr_coordinates new_coordinates;
 
-	new_coordinates.ddr_idx = ddrIdx;
-	new_coordinates.offset  = offset;
+	new_coordinates.ddr_idx           = ddrIdx;
+	new_coordinates.offset            = offset;
+	new_coordinates.allocation_offset = offset;
 
 	devmem_handle->local_ddr_map[vaddr] = new_coordinates;
 
 	ddr_block new_block;
 
-	new_block.phy_addr = get_extmemBaseAddr(handle, ddrIdx) + offset;
-	new_block.size     = (size + (1 << 8) - 1) & ~((1 << 8) - 1); // 256 byte aligned
-	new_block.pid      = getpid();
+	new_block.phy_addr              = get_extmemBaseAddr(handle, ddrIdx) + offset;
+	new_block.size                  = aligned_size;
+	new_block.requested_size        = size;
+	new_block.pid                   = getpid();
+	new_block.allocation_references = 1;
 
 	devmem_handle->ddr_map[ddrIdx][offset] = new_block;
 
@@ -787,54 +962,72 @@ void* ddr_malloc(void* handle, size_t ddrIdx, size_t size)
 
 void* ddr_malloc_sub(void* handle, void* parent_vaddr, size_t offset, size_t size)
 {
+	return ddr_malloc_sub_impl(handle, parent_vaddr, offset, size, 0);
+}
+
+static void*
+ddr_malloc_sub_impl(void* handle, void* parent_vaddr, size_t offset, size_t size, uint64_t parent_limit)
+{
 	DEVMEMHandle* devmem_handle = (DEVMEMHandle*)handle;
 
 	std::lock_guard<std::mutex> malloc_mutex_lock(devmem_mutex);
 
-	std::map<void*, ddr_coordinates>::iterator parent_itr = devmem_handle->local_ddr_map.find(parent_vaddr);
-
-	if (parent_itr == devmem_handle->local_ddr_map.end())
+	auto parent_itr = devmem_handle->local_ddr_map.find(parent_vaddr);
+	if (parent_itr == devmem_handle->local_ddr_map.end() || parent_itr->second.references == 0)
 	{
 		vart_ml_log(LOG_ERR, "Parent vaddr not found in local_ddr_map.\n");
 		return NULL;
 	}
 
-	size_t ddr_idx    = parent_itr->second.ddr_idx;
-	size_t parent_off = parent_itr->second.offset;
-
-	std::map<uint64_t, ddr_block>::iterator parent_block_itr =
-	    devmem_handle->ddr_map[ddr_idx].find(parent_off);
-	if (parent_block_itr == devmem_handle->ddr_map[ddr_idx].end())
+	const size_t   ddr_idx          = parent_itr->second.ddr_idx;
+	const uint64_t parent_off       = parent_itr->second.offset;
+	const uint64_t allocation_off   = parent_itr->second.allocation_offset;
+	auto&          blocks           = devmem_handle->ddr_map[ddr_idx];
+	auto           parent_block_itr = blocks.find(parent_off);
+	auto           allocation_itr   = blocks.find(allocation_off);
+	if (parent_block_itr == blocks.end() || allocation_itr == blocks.end())
 	{
 		vart_ml_log(LOG_ERR, "Parent buffer not found in ddr_map.\n");
 		return NULL;
 	}
 
-	if (offset + size > parent_block_itr->second.size)
+	// An addr can distinguish views that start at the same pointer.
+	const uint64_t parent_size =
+	    std::min(parent_limit ? parent_limit : parent_block_itr->second.requested_size,
+	             allocation_itr->second.requested_size - (parent_off - allocation_off));
+	if (size == 0 || offset > parent_size || size > parent_size - offset)
 	{
 		vart_ml_log(LOG_ERR, "Sub-buffer [offset=%zu, size=%zu] overflows parent buffer.\n", offset, size);
 		return NULL;
 	}
 
-	void* sub_vaddr = (uint8_t*)parent_vaddr + offset;
+	void*           sub_vaddr = (uint8_t*)parent_vaddr + offset;
+	ddr_coordinates coordinates;
+	coordinates.ddr_idx           = ddr_idx;
+	coordinates.offset            = parent_off + offset;
+	coordinates.allocation_offset = allocation_off;
 
-	ddr_coordinates new_coordinates;
-	new_coordinates.ddr_idx = ddr_idx;
-	new_coordinates.offset  = parent_off + offset;
+	ddr_block block;
+	block.phy_addr       = get_extmemBaseAddr(handle, ddr_idx) + coordinates.offset;
+	block.requested_size = size;
+	block.pid            = getpid();
 
-	devmem_handle->local_ddr_map[sub_vaddr] = new_coordinates;
-
-	// Only insert a new ddr_map entry when it doesn't collide with an existing one.
-	// When offset==0, parent_off+offset==parent_off is already present; reuse it.
-	if (!devmem_handle->ddr_map[ddr_idx].contains(parent_off + offset))
+	// Offset-zero and duplicate views share an address, but each owns a reference.
+	const auto [block_itr, inserted_block] = blocks.try_emplace(coordinates.offset, block);
+	try
 	{
-		ddr_block new_block;
-		new_block.phy_addr = get_extmemBaseAddr(handle, ddr_idx) + parent_off + offset;
-		new_block.size     = (size + (1 << 8) - 1) & ~((1 << 8) - 1);
-		new_block.pid      = getpid();
-
-		devmem_handle->ddr_map[ddr_idx][parent_off + offset] = new_block;
+		const auto [view_itr, inserted_view] =
+		    devmem_handle->local_ddr_map.try_emplace(sub_vaddr, coordinates);
+		if (!inserted_view)
+			++view_itr->second.references;
 	}
+	catch (...)
+	{
+		if (inserted_block)
+			blocks.erase(block_itr);
+		throw;
+	}
+	++allocation_itr->second.allocation_references;
 
 	return sub_vaddr;
 }
@@ -845,20 +1038,32 @@ int ddr_free(void* handle, void* ddr_vaddr)
 
 	std::lock_guard<std::mutex> free_mutex_lock(devmem_mutex);
 
-	std::map<void*, ddr_coordinates>::iterator local_ddr_itr = devmem_handle->local_ddr_map.find(ddr_vaddr);
-
-	if (local_ddr_itr == devmem_handle->local_ddr_map.end())
+	auto view_itr = devmem_handle->local_ddr_map.find(ddr_vaddr);
+	if (view_itr == devmem_handle->local_ddr_map.end() || view_itr->second.references == 0)
 		return vart_ml_error::SUCCESS;
 
-	size_t   ddr_idx = local_ddr_itr->second.ddr_idx;
-	uint64_t offset  = local_ddr_itr->second.offset;
+	const size_t   ddr_idx        = view_itr->second.ddr_idx;
+	const uint64_t offset         = view_itr->second.offset;
+	const uint64_t allocation_off = view_itr->second.allocation_offset;
+	auto&          blocks         = devmem_handle->ddr_map[ddr_idx];
+	auto           allocation_itr = blocks.find(allocation_off);
+	assert(allocation_itr != blocks.end() && allocation_itr->second.allocation_references != 0);
 
-	std::map<uint64_t, ddr_block>::iterator ddr_itr = devmem_handle->ddr_map[ddr_idx].find(offset);
+	--view_itr->second.references;
+	--allocation_itr->second.allocation_references;
+	if (offset != allocation_off && view_itr->second.references == 0)
+	{
+		blocks.erase(offset);
+		devmem_handle->local_ddr_map.erase(view_itr);
+	}
 
-	if (ddr_itr != devmem_handle->ddr_map[ddr_idx].end())
-		devmem_handle->ddr_map[ddr_idx].erase(ddr_itr);
-
-	devmem_handle->local_ddr_map.erase(local_ddr_itr);
+	// Keep the parent reserved, even if it was freed before its views.
+	if (allocation_itr->second.allocation_references == 0)
+	{
+		void* parent_vaddr = (uint8_t*)ddr_vaddr - (offset - allocation_off);
+		devmem_handle->local_ddr_map.erase(parent_vaddr);
+		blocks.erase(allocation_itr);
+	}
 
 	return vart_ml_error::SUCCESS;
 }
@@ -873,6 +1078,14 @@ void ddr_sync_from_device(void* handle, void* buffer)
 {
 	(void)handle;
 	(void)buffer;
+}
+
+void* ddr_import_dma_buf(void* handle, int dma_fd, size_t size)
+{
+	(void)handle;
+	(void)dma_fd;
+	(void)size;
+	return nullptr;
 }
 
 int ddr_export_buffer(void* handle, void* buffer)
@@ -893,10 +1106,27 @@ int destroy_ip_context(void* handle)
 {
 	DEVMEMHandle* devmem_handle = (DEVMEMHandle*)handle;
 
+	std::lock_guard<std::mutex> destroy_mutex_lock(devmem_mutex);
+
+	// Preserve the backend while runners or tensor allocations still depend on it.
+	for (const auto& ip : devmem_handle->ip)
+		if (ip.connect_count != 0)
+			return vart_ml_log_err_msg(vart_ml_error::IO_CONTEXT_IN_USE,
+			                           "Cannot destroy DEVMEM context with active IP connections.\n");
+
+	if (!devmem_handle->local_ddr_map.empty())
+		return vart_ml_log_err_msg(vart_ml_error::IO_CONTEXT_IN_USE,
+		                           "Cannot destroy DEVMEM context with live buffer allocations.\n");
+
 	int err = vart_ml_error::SUCCESS;
 
+	const auto record_error = [&](int cleanup_err) {
+		if (err == vart_ml_error::SUCCESS)
+			err = cleanup_err;
+	};
+
 	for (size_t ip_idx = 0; ip_idx < devmem_handle->ip.size(); ip_idx++)
-		err += disconnect_ip_helper(devmem_handle->ip[ip_idx]);
+		record_error(disconnect_ip_helper(devmem_handle->ip[ip_idx]));
 
 	// Free all allocated ddr blocks
 	for (auto local_ddr_itr = devmem_handle->local_ddr_map.begin();
@@ -912,16 +1142,20 @@ int destroy_ip_context(void* handle)
 		local_ddr_itr = devmem_handle->local_ddr_map.erase(local_ddr_itr);
 	}
 
-	for (size_t i = 0; i < get_nbddrs(handle); i++)
-		if (munmap((void*)devmem_handle->ddr[i].base_vaddr, get_extmemlen(handle, i)))
-			return vart_ml_log_err_msg(SYSTEM_ERROR_UNMAP_FAILURE, "munmap VART ML DDR.\n");
+	for (const auto& region : devmem_handle->ddr)
+		if (region.base_vaddr && munmap((void*)region.base_vaddr, region.size))
+			record_error(vart_ml_log_err_msg(SYSTEM_ERROR_UNMAP_FAILURE, "munmap VART ML DDR.\n"));
 
 	if (devmem_handle->noc.base_vaddr != NULL
 	    && munmap((void*)devmem_handle->noc.base_vaddr, devmem_handle->noc.size))
-		return vart_ml_log_err_msg(SYSTEM_ERROR_UNMAP_FAILURE, "munmap NOC.\n");
+		record_error(vart_ml_log_err_msg(SYSTEM_ERROR_UNMAP_FAILURE, "munmap NOC.\n"));
 
 	if (close(npufd))
-		return vart_ml_log_err_msg(FILE_ACCESS_CLOSE_FAILURE, "Can not close /dev/mem.\n");
+		record_error(vart_ml_log_err_msg(FILE_ACCESS_CLOSE_FAILURE, "Can not close /dev/mem.\n"));
+
+	npufd               = -1;
+	is_peripheral_ready = false;
+	is_arch_set         = false;
 
 	if (devmem_handle)
 		delete devmem_handle;
@@ -948,8 +1182,15 @@ unsigned int get_ip_fpga_info_attribute(void* handle, uint32_t ip_idx, char* att
 	if (fpga_info.empty())
 		throw std::runtime_error(vart_ml_error::exception_message(vart_ml_error::CONFIG_MISSING_FPGA_INFO));
 
-	std::string str(attr);
-	return STRINGTOUL(fpga_info[str]);
+	// Preserve zero for attributes absent from older FPGA metadata.
+	if (fpga_info.find(attr) == fpga_info.end())
+		return 0;
+
+	uint32_t  value;
+	const int err = get_fpga_info_uint32(fpga_info, attr, value);
+	if (err)
+		throw std::runtime_error(vart_ml_error::exception_message(err));
+	return value;
 }
 
 char* get_boardname(void* handle, uint32_t ip_idx)
@@ -990,6 +1231,10 @@ size_t get_ddr_free_bytes(void* handle, size_t ddrIdx)
 
 	for (const auto& entry : devmem_handle->ddr_map[ddrIdx])
 	{
+		// Views are covered by their parent reservation.
+		if (entry.second.allocation_references == 0)
+			continue;
+
 		if (entry.first > cursor)
 			free_bytes += entry.first - cursor;
 		cursor = entry.first + entry.second.size;

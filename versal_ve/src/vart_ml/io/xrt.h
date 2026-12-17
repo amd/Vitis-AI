@@ -42,6 +42,7 @@ extern "C"
 		uint64_t phy_addr;
 		uint64_t offset;
 		uint64_t nbuff_conf_val;
+		uint64_t allocation_size; // Bytes from ddr_vaddr, or zero for a raw memory address.
 	};
 
 	/**
@@ -294,6 +295,9 @@ extern "C"
 	 * @return File descriptor on success, or -1 on failure.
 	 */
 	int ddr_export_buffer(void* handle, void* buffer);
+
+	/** Import a borrowed DMA-BUF descriptor; release the returned BO with ddr_free. */
+	void* ddr_import_dma_buf(void* handle, int dma_fd, size_t size);
 
 	/**
 	 * @brief Wait for the end of inference (XRT) interrupt.

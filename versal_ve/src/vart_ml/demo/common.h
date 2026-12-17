@@ -16,10 +16,14 @@
  * limitations under the License.
  */
 
+#include <array>
+#include <cstdlib>
 #include <fstream>
 #include <getopt.h>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <new>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -65,6 +69,10 @@ enum OptionVal
 	OPT_USE_EXTERNAL_QUANT,
 	OPT_USE_ONNX_SUBGRAPHS,
 	OPT_USE_SNAPSHOT_GOLD,
+	OPT_DUMP_COCO_JSON,
+	OPT_POSTPROCESS,
+	OPT_CONF_THRESHOLD,
+	OPT_CLASSES,
 };
 
 /**
@@ -119,11 +127,31 @@ struct options
 	std::vector<float>                       stddev       = { 255.0f, 255.0f, 255.0f };
 	std::pair<std::string, std::vector<int>> resizeType   = { "PanScan", { 224, 224 } };
 
+	// Detection postprocessing options
+	std::string      dumpCocoJson;
+	bool             postprocess   = false;
+	float            confThreshold = 0.001f;
+	std::vector<int> classes; // original 80-class index of each model class (--classes)
+
 	// --- Set by read_images_options() (call only after the runner is created) ---
 	size_t                                                       nbImages  = 0;
 	size_t                                                       batchSize = 0;
 	std::vector<std::map<std::string, std::string>>              data_types;
-	std::vector<std::map<std::string, std::vector<std::string>>> goldFiles;
+	std::vector<std::map<std::string, std::vector<std::string>>> inputGoldFiles;
+	std::vector<std::map<std::string, std::vector<std::string>>> outputGoldFiles;
+	std::vector<float>                                           gold_rtol;
+	std::vector<float>                                           gold_atol;
+};
+
+/**
+ * @brief Where the resized image lands in the network input: input pixel = resized pixel + offset.
+ */
+struct ResizeGeometry
+{
+	int resized_h = 0;
+	int resized_w = 0;
+	int offset_x  = 0;
+	int offset_y  = 0;
 };
 
 /**
@@ -217,6 +245,8 @@ int read_categories(const std::string& labels_file, std::vector<std::string>& ca
  */
 int read_gold(const std::string& gold_file, std::map<std::string, std::string>& gold);
 
+std::string gold_file_name(const std::string& tensor_name);
+
 /**
  * @brief Configure DDR lists if empty or check if forced DDRs are correct
  *
@@ -255,6 +285,27 @@ int allocate_ultrascale_batch_tensors(const struct options&                     
                                       const char*                                buffer_type);
 
 /**
+ * @brief Compute the geometry of the --resizeType resize of an image to the network input.
+ *
+ * @param options Program options
+ * @param img_h Height of the original image
+ * @param img_w Width of the original image
+ * @param height Height of the network input
+ * @param width Width of the network input
+ * @return ResizeGeometry The resize geometry.
+ */
+ResizeGeometry resizeGeometry(const struct options& options, int img_h, int img_w, int height, int width);
+
+/**
+ * @brief Get the [H, W, C] shape to use for preprocessing a native-format tensor, accounting for
+ * the tiled memory layouts used by the NPU.
+ *
+ * @param info Info of the native-format tensor
+ * @return std::array<uint32_t, 3> The [H, W, C] shape.
+ */
+std::array<uint32_t, 3> native_hwc_shape(const vart::NpuTensorInfo& info);
+
+/**
  * @brief Apply the preprocessing to a set of images
  *
  * Preprocess all input images. If quantization option is enabled, proceed with quantization of images as
@@ -280,14 +331,14 @@ int preprocess_batch(const struct options&                      options,
  * @param first_image_index Index of the first image in the batch
  * @param results Inference results
  * @param nbComparedImages Number of images that got compared to gold results
- * @param accuracy[2] Array of accuracies to fill
+ * @param accuracy Pair of accuracies to fill
  * @param network Network name to display
  */
 void compare_gold(const struct options&                  options,
                   size_t                                 first_image_index,
                   const std::vector<std::vector<float>>& results,
                   size_t&                                nbComparedImages,
-                  float                                  accuracy[2],
+                  std::pair<float, float>&               accuracy,
                   const std::string&                     network);
 
 /**
@@ -297,7 +348,9 @@ void compare_gold(const struct options&                  options,
  * @param accuracy Accuracy computed by demo
  * @param nbComparedImages Number of images compared to a gold file
  */
-void print_accuracy_summary_headless(const std::string& network, float accuracy[2], size_t nbComparedImages);
+void print_accuracy_summary_headless(const std::string&             network,
+                                     const std::pair<float, float>& accuracy,
+                                     size_t                         nbComparedImages);
 
 /**
  * @brief Prints the accuracy summary
@@ -306,7 +359,9 @@ void print_accuracy_summary_headless(const std::string& network, float accuracy[
  * @param accuracy Accuracy computed by demo
  * @param nbComparedImages Number of images compared to a gold file
  */
-void print_accuracy_summary(const std::string& network, float accuracy[2], size_t nbComparedImages);
+void print_accuracy_summary(const std::string&             network,
+                            const std::pair<float, float>& accuracy,
+                            size_t                         nbComparedImages);
 
 /**
  * @brief Get minimum or maximum batch size from multiple runners
@@ -317,18 +372,61 @@ void print_accuracy_summary(const std::string& network, float accuracy[2], size_
  */
 size_t get_min_or_max_batch_size(bool is_max, std::vector<std::shared_ptr<vart::Runner>>& runners);
 
+/* Owns the raw CPU buffers that NpuTensor views point into.
+ * NpuTensor holds a non-owning void* (USER_POINTER_CMA), so this pool
+ * must outlive every tensor collection built from it.
+ * Declare before the tensor vectors so that C++ destroys it last. */
+class cpu_buffer_pool
+{
+  public:
+	void* allocate(size_t size)
+	{
+		std::unique_ptr<void, decltype(&std::free)> buffer(std::malloc(size), &std::free);
+		if (!buffer)
+			throw std::bad_alloc();
+		buffers_.push_back(std::move(buffer));
+		return buffers_.back().get();
+	}
+
+  private:
+	std::vector<std::unique_ptr<void, decltype(&std::free)>> buffers_;
+};
+
+/* Declare after tensors: shutting down the runners joins active workers
+ * before tensor views and their CPU buffers are destroyed. */
+class runner_cleanup
+{
+  public:
+	explicit runner_cleanup(std::shared_ptr<vart::Runner>& runner) : runner_(&runner) {}
+	explicit runner_cleanup(std::vector<std::shared_ptr<vart::Runner>>& runners) : runners_(&runners) {}
+	~runner_cleanup()
+	{
+		if (runner_)
+			runner_->reset();
+		if (runners_)
+			runners_->clear();
+	}
+	runner_cleanup(const runner_cleanup&)            = delete;
+	runner_cleanup& operator=(const runner_cleanup&) = delete;
+
+  private:
+	std::shared_ptr<vart::Runner>*              runner_  = nullptr;
+	std::vector<std::shared_ptr<vart::Runner>>* runners_ = nullptr;
+};
+
 /**
  * @brief Allocate NPU tensor buffers for a runner
  *
  * @param runner The VART runner
  * @param direction INPUT or OUTPUT
- * @param tensor_type CPU or HW
- * @param batch_size Number of batches to allocate
+ * @param batch_size Number of samples to allocate
+ * @param cpu_buffers Owner that keeps allocated buffers alive until tensors are destroyed
  * @return std::vector<std::vector<vart::NpuTensor>> Allocated tensors [batch][tensor_idx]
  */
 std::vector<std::vector<vart::NpuTensor>> allocate_tensor_buffers(std::shared_ptr<vart::Runner> runner,
                                                                   vart::TensorDirection         direction,
-                                                                  size_t                        batch_size);
+                                                                  size_t                        batch_size,
+                                                                  cpu_buffer_pool&              cpu_buffers);
 
 template <typename T>
 struct is_vector : std::false_type
@@ -433,7 +531,7 @@ size_t get_commit_headroom_bytes();
  * Mirrors the ddr_list[(b + i) % ddr_list.size()] allocation loop so the
  * caller can check per-bank headroom before actually allocating.
  *
- * @param tensors    Tensor descriptors whose size_in_bytes will be summed.
+ * @param tensors    Tensor descriptors whose allocation_size_in_bytes will be summed.
  * @param ddr_list   Round-robin list of DDR bank indices.
  * @param nbBatches  Number of batches to simulate.
  * @param batchSize  Number of samples per batch.
@@ -467,7 +565,7 @@ int check_mem_budget(size_t needed_all,
                      size_t needed_fly,
                      size_t onnx_scratch,
                      size_t nbBatches,
-                     int&   inbuf_alloc_fail);
+                     bool&  inbuf_alloc_fail);
 
 /**
  * @brief Check whether enough NPU DDR is available before allocating native buffers.
@@ -483,4 +581,4 @@ int check_npu_ddr_budget(const std::map<uint8_t, size_t>& needed_all,
                          const std::map<uint8_t, size_t>& needed_fly,
                          std::shared_ptr<vart::Runner>    runner,
                          size_t                           nbBatches,
-                         int&                             inbuf_alloc_fail);
+                         bool&                            inbuf_alloc_fail);

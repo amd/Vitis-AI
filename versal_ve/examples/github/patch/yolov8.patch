@@ -1,0 +1,590 @@
+diff --git a/run b/run
+new file mode 100755
+index 000000000..b165e9eb3
+--- /dev/null
++++ b/run
+@@ -0,0 +1,42 @@
++#!/usr/bin/env python3
++# -*- coding: utf-8 -*-
++from ultralytics import YOLO
++
++import os
++import json
++import argparse
++
++parser = argparse.ArgumentParser(prog='ultralytics Yolov8 wrapper')
++parser.add_argument('--model', type=str, required=True)
++parser.add_argument('--mode', type=str, required=True)
++parser.add_argument('--data', type=str, required=True)
++parser.add_argument('--batch', type=int, required=False, default=1)
++
++args = parser.parse_args()
++
++def get_imgsz():
++	# QA_SIZE_IMGS is given as "WxH" (e.g. "640x640"). val expects a single
++	# int (square), so collapse equal dimensions and otherwise pass [h, w].
++	size = os.environ.get("QA_SIZE_IMGS")
++	if not size:
++		return {}
++	w, h = (int(v) for v in size.lower().split("x"))
++	return {"imgsz": w if w == h else [h, w]}
++
++model = YOLO(args.model)
++if args.mode == "val":
++	metrics = model.val(batch=args.batch, data=args.data, **get_imgsz())
++
++	names = ["top1", "top5"] if "cls" in args.model else ["mAP50", "mAP"]
++	values = [metrics.results_dict[m] for m in metrics.keys[-2:]]
++	acc_dict = {
++		"metrics": [dict(name=n, value=v) for n,v in zip(names, values)],
++		"dataset": args.data[:-5], # Get args.data and remove the '.yaml' at the end (5 characters)
++		"nbImages": int(os.environ.get("QA_NB_IMGS", 100)),
++	}
++
++	with open("zebra_accuracy.json", 'w') as acc_file:
++		json.dump(acc_dict, acc_file, indent=2)
++elif args.mode == "predict":
++	pass
++	#TODO to predict on custom data, Vaisw demo would go there most likely
+diff --git a/settings.yaml b/settings.yaml
+new file mode 100644
+index 000000000..3e9f1e67c
+--- /dev/null
++++ b/settings.yaml
+@@ -0,0 +1,16 @@
++settings_version: 0.0.4
++datasets_dir: ./datasets
++weights_dir: ./weights
++runs_dir: ./runs
++uuid: 35ecb26e05391c7db49c67601984e77da31962b28dd194e3f2579a085a7ef9d0
++sync: true
++api_key: ''
++clearml: true
++comet: true
++dvc: true
++hub: true
++mlflow: true
++neptune: true
++raytune: true
++tensorboard: true
++wandb: true
+diff --git a/ultralytics/data/augment.py b/ultralytics/data/augment.py
+index 432023c72..8214f7eae 100644
+--- a/ultralytics/data/augment.py
++++ b/ultralytics/data/augment.py
+@@ -3,6 +3,7 @@
+ import math
+ import random
+ from copy import deepcopy
++import os
+ 
+ import cv2
+ import numpy as np
+@@ -546,9 +547,14 @@ class LetterBox:
+         """Return updated labels and image with added border."""
+         if labels is None:
+             labels = {}
++
+         img = labels.get('img') if image is None else image
+         shape = img.shape[:2]  # current shape [height, width]
+-        new_shape = labels.pop('rect_shape', self.new_shape)
++        if os.environ.get('QA_SIZE_IMGS'):
++            labels.pop('rect_shape', None)
++            new_shape = tuple(int(v) for v in reversed(os.environ.get('QA_SIZE_IMGS').lower().split('x')))
++        else:
++            new_shape = labels.pop('rect_shape', self.new_shape) if not os.getenv('VAISW_WORKAROUND_RESIZE') else self.new_shape
+         if isinstance(new_shape, int):
+             new_shape = (new_shape, new_shape)
+ 
+@@ -795,7 +801,7 @@ def classify_transforms(size=224, rect=False, mean=(0.0, 0.0, 0.0), std=(1.0, 1.
+     """Transforms to apply if albumentations not installed."""
+     if not isinstance(size, int):
+         raise TypeError(f'classify_transforms() size {size} must be integer, not (list, tuple)')
+-    transforms = [ClassifyLetterBox(size, auto=True) if rect else CenterCrop(size), ToTensor()]
++    transforms = [ClassifyLetterBox(size, auto=not os.getenv('VAISW_WORKAROUND_RESIZE')) if rect else CenterCrop(size), ToTensor()]
+     if any(mean) or any(std):
+         transforms.append(T.Normalize(mean, std, inplace=True))
+     return T.Compose(transforms)
+diff --git a/ultralytics/data/build.py b/ultralytics/data/build.py
+index 33b5edadd..874d07275 100644
+--- a/ultralytics/data/build.py
++++ b/ultralytics/data/build.py
+@@ -16,7 +16,7 @@ from ultralytics.utils import RANK, colorstr
+ from ultralytics.utils.checks import check_file
+ 
+ from .dataset import YOLODataset
+-from .utils import PIN_MEMORY
++from .utils import PIN_MEMORY, LOGGER
+ 
+ 
+ class InfiniteDataLoader(dataloader.DataLoader):
+@@ -92,7 +92,24 @@ def build_yolo_dataset(cfg, img_path, batch, data, mode='train', rect=False, str
+ 
+ def build_dataloader(dataset, batch, workers, shuffle=True, rank=-1):
+     """Return an InfiniteDataLoader or DataLoader for training or validation set."""
++    if nb_imgs := int(os.getenv('QA_NB_IMGS', 0)):
++        dataset_len = len(dataset)
++        nb_imgs = min(nb_imgs, dataset_len)
++        LOGGER.warning(f'⚠️[VAISW]:For QA purposes, reducing dataset length from {dataset_len} to {nb_imgs} images')
++        if hasattr(dataset, 'im_files'):
++            dataset.im_files = dataset.im_files[:nb_imgs]
++            for attr in ('labels', 'npy_files', 'ims'):
++                if hasattr(dataset, attr) and len(getattr(dataset, attr)) == dataset_len:
++                    setattr(dataset, attr, getattr(dataset, attr)[:nb_imgs])
++            if hasattr(dataset, 'ni'):
++                dataset.ni = nb_imgs
++        elif hasattr(dataset, 'samples'):
++            dataset.samples = dataset.samples[:nb_imgs]
++        else:
++            LOGGER.warning(f'⚠️[VAISW]: Dataset reduction not supported for dataset type {type(dataset)}, reverting to full dataset of {dataset_len} images')
++            del os.environ['QA_NB_IMGS']
+     batch = min(batch, len(dataset))
++
+     nd = torch.cuda.device_count()  # number of CUDA devices
+     nw = min([os.cpu_count() // max(nd, 1), batch if batch > 1 else 0, workers])  # number of workers
+     sampler = None if rank == -1 else distributed.DistributedSampler(dataset, shuffle=shuffle)
+diff --git a/ultralytics/engine/validator.py b/ultralytics/engine/validator.py
+index 8d8349bda..19ba4f482 100644
+--- a/ultralytics/engine/validator.py
++++ b/ultralytics/engine/validator.py
+@@ -18,12 +18,14 @@ Usage - formats:
+                           yolov8n_edgetpu.tflite     # TensorFlow Edge TPU
+                           yolov8n_paddle_model       # PaddlePaddle
+ """
++import os
+ import json
+ import time
+ from pathlib import Path
+ 
+ import numpy as np
+ import torch
++import os
+ 
+ from ultralytics.cfg import get_cfg, get_save_dir
+ from ultralytics.data.utils import check_cls_dataset, check_det_dataset
+@@ -157,16 +159,61 @@ class BaseValidator:
+         bar = TQDM(self.dataloader, desc=self.get_desc(), total=len(self.dataloader))
+         self.init_metrics(de_parallel(model))
+         self.jdict = []  # empty before each val
++
++        if os.environ.get('VAISW_WORKAROUND_ZERO_COPY'):
++            import VART
++            model = VART.Runner(snapshot_dir=os.environ.get('VAISW_SNAPSHOT_DIRECTORY'))
++
++            if model.set_input_zero_copy():
++                raise AttributeError(
++                    "Cannot modify native format of all input tensors. "
++                    "At least one tensor is linked to a CPU node.")
++            # Allocate native buffers capable of holding data
++            zero_copy_buffer = model.alloc_ddr_bufs()
++
++            if model.set_output_zero_copy():
++                raise AttributeError(
++                    "Cannot modify native format of all output tensors. "
++                    "At least one tensor is linked to a CPU node.")
++        
+         for batch_i, batch in enumerate(bar):
+             self.run_callbacks('on_val_batch_start')
+             self.batch_i = batch_i
+             # Preprocess
+-            with dt[0]:
+-                batch = self.preprocess(batch)
++            if not os.environ.get('VAISW_WORKAROUND_SKIP_PREPROC'):
++                with dt[0]:
++                    batch = self.preprocess(batch)
+ 
+             # Inference
+-            with dt[1]:
+-                preds = model(batch['img'], augment=augment)
++            if os.environ.get('VAISW_WORKAROUND_ZERO_COPY'):
++                im = [batch['img'].numpy()]
++
++                # Quantize
++                im = [
++                    (arr * coeff).round().clip(min=-128, max=127).astype(dtype) if (coeff != -1) else arr
++                    for arr, coeff, dtype in zip(im, model.input_coeffs, model.input_native_types)
++                ]
++
++                # Conversion to NHWC
++                im = [
++                    np.transpose(d, (0, 2, 3, 1)) for d in im
++                ]
++
++                # Pad and Copy to buffer
++                for i in range(len(im)):
++                    padding = model.input_native_shape[i][3] - im[i].shape[3]
++                    if padding:
++                        pad = np.zeros((im[i].shape[0], im[i].shape[1], im[i].shape[2], padding), dtype=im[i].dtype)
++                        im[i] = np.concatenate((im[i], pad), axis=3)
++                    np.copyto(zero_copy_buffer[i], im[i])
++
++                preds = model(zero_copy_buffer)
++
++                preds = torch.tensor(np.asfortranarray(preds[0]))
++            else:
++                with dt[1]:
++                    preds = model(batch['img'], augment=augment)
++                    if os.environ.get('VAISW_WORKAROUND_NHWC_OUTPUT') != None: preds = preds.transpose(1, 2)
+ 
+             # Loss
+             with dt[2]:
+diff --git a/ultralytics/models/yolo/detect/predict.py b/ultralytics/models/yolo/detect/predict.py
+index 28cbd7cec..6a75a380f 100644
+--- a/ultralytics/models/yolo/detect/predict.py
++++ b/ultralytics/models/yolo/detect/predict.py
+@@ -2,6 +2,7 @@
+ 
+ from ultralytics.engine.predictor import BasePredictor
+ from ultralytics.engine.results import Results
++from ultralytics.nn.modules.head import Detect
+ from ultralytics.utils import ops
+ 
+ 
+@@ -27,7 +28,8 @@ class DetectionPredictor(BasePredictor):
+                                         self.args.iou,
+                                         agnostic=self.args.agnostic_nms,
+                                         max_det=self.args.max_det,
+-                                        classes=self.args.classes)
++                                        classes=Detect.translate_class_filter(self.args.classes))
++        Detect.restore_class_ids(preds)
+ 
+         if not isinstance(orig_imgs, list):  # input images are a torch.Tensor, not a list
+             orig_imgs = ops.convert_torch2numpy_batch(orig_imgs)
+diff --git a/ultralytics/models/yolo/detect/val.py b/ultralytics/models/yolo/detect/val.py
+index 6fca481a3..686d5f0d3 100644
+--- a/ultralytics/models/yolo/detect/val.py
++++ b/ultralytics/models/yolo/detect/val.py
+@@ -8,6 +8,7 @@ import torch
+ 
+ from ultralytics.data import build_dataloader, build_yolo_dataset, converter
+ from ultralytics.engine.validator import BaseValidator
++from ultralytics.nn.modules.head import Detect
+ from ultralytics.utils import LOGGER, ops
+ from ultralytics.utils.checks import check_requirements
+ from ultralytics.utils.metrics import ConfusionMatrix, DetMetrics, box_iou
+@@ -79,13 +80,46 @@ class DetectionValidator(BaseValidator):
+ 
+     def postprocess(self, preds):
+         """Apply Non-maximum suppression to prediction outputs."""
+-        return ops.non_max_suppression(preds,
+-                                       self.args.conf,
+-                                       self.args.iou,
+-                                       labels=self.lb,
+-                                       multi_label=True,
+-                                       agnostic=self.args.single_cls,
+-                                       max_det=self.args.max_det)
++        # Eval only. model() already ran NMS and returned the head layout (batch, nc+4, k),
++        # xywh plus class scores, with unused topK slots left at zero.
++        if os.environ.get('VAISW_WORKAROUND_SKIP_NMS') and not self.training:
++            return Detect.restore_class_ids(self._decode_nms_topk(preds))
++        return Detect.restore_class_ids(
++            ops.non_max_suppression(preds,
++                                    self.args.conf,
++                                    self.args.iou,
++                                    labels=self.lb,
++                                    multi_label=True,
++                                    agnostic=self.args.single_cls,
++                                    max_det=self.args.max_det))
++
++    def _decode_nms_topk(self, preds):
++        """Decode (batch, nc+4, k) topK boxes into per-image (n, 6) xyxy/conf/cls detections."""
++        if isinstance(preds, (list, tuple)):  # (inference_out, ...) from a PyTorch eval forward
++            preds = preds[0]
++        if os.environ.get('VAISW_WORKAROUND_NHWC_OUTPUT') == None:
++            preds = preds.transpose(-1, -2)  # (batch, k, nc+4), one detection per row
++        nc = preds.shape[-1] - 4
++        multi_label = nc > 1
++        decoded = []
++        for pred in preds:
++            pred = pred[pred.abs().sum(-1) != 0]  # drop 0-padded rows
++            if not pred.shape[0]:
++                decoded.append(torch.zeros((0, 6), device=self.device))
++                continue
++            box = ops.xywh2xyxy(pred[:, :4])
++            scores = pred[:, 4:4 + nc]
++            if multi_label:
++                i, j = torch.where(scores > self.args.conf)
++                det = torch.cat((box[i], scores[i, j, None], j[:, None].float()), 1) if i.numel() else pred.new_zeros((0, 6))
++            else:
++                conf, j = scores.max(1, keepdim=True)
++                det = torch.cat((box, conf, j.float()), 1)
++                det = det[conf.view(-1) > self.args.conf]
++            if det.shape[0] > 1:
++                det = det[det[:, 4].argsort(descending=True)]
++            decoded.append(det[:self.args.max_det].to(self.device))
++        return decoded
+ 
+     def update_metrics(self, preds, batch):
+         """Metrics."""
+@@ -235,6 +269,7 @@ class DetectionValidator(BaseValidator):
+         box = ops.xyxy2xywh(predn[:, :4])  # xywh
+         box[:, :2] -= box[:, 2:] / 2  # xy center to top-left corner
+         for p, b in zip(predn.tolist(), box.tolist()):
++            # breakpoint()
+             self.jdict.append({
+                 'image_id': image_id,
+                 'category_id': self.class_map[int(p[5])],
+diff --git a/ultralytics/nn/autobackend.py b/ultralytics/nn/autobackend.py
+index 633aa9dbf..8f5c3ca9a 100644
+--- a/ultralytics/nn/autobackend.py
++++ b/ultralytics/nn/autobackend.py
+@@ -1,5 +1,6 @@
+ # Ultralytics YOLO 🚀, AGPL-3.0 license
+ 
++import os
+ import ast
+ import contextlib
+ import json
+@@ -330,6 +331,8 @@ class AutoBackend(nn.Module):
+             (tuple): Tuple containing the raw output tensor, and processed output for visualization (if visualize=True)
+         """
+         b, ch, h, w = im.shape  # batch, channel, height, width
++        if os.environ.get('VAISW_WORKAROUND_SKIP_PREPROC'):
++            im = im.to(torch.float32)
+         if self.fp16 and im.dtype != torch.float16:
+             im = im.half()  # to FP16
+         if self.nhwc:
+@@ -456,19 +459,15 @@ class AutoBackend(nn.Module):
+ 
+     def warmup(self, imgsz=(1, 3, 640, 640)):
+         """
+-        Warm up the model by running one forward pass with a dummy input.
++        No-op warmup hook.
+ 
+         Args:
+-            imgsz (tuple): The shape of the dummy input tensor in the format (batch_size, channels, height, width)
++            imgsz (tuple): Unused dummy input tensor shape.
+ 
+         Returns:
+-            (None): This method runs the forward pass and don't return any value
++            (None): This method intentionally skips model warmup.
+         """
+-        warmup_types = self.pt, self.jit, self.onnx, self.engine, self.saved_model, self.pb, self.triton, self.nn_module
+-        if any(warmup_types) and (self.device.type != 'cpu' or self.triton):
+-            im = torch.empty(*imgsz, dtype=torch.half if self.fp16 else torch.float, device=self.device)  # input
+-            for _ in range(2 if self.jit else 1):  #
+-                self.forward(im)  # warmup
++        return None
+ 
+     @staticmethod
+     def _apply_default_class_names(data):
+diff --git a/ultralytics/nn/modules/head.py b/ultralytics/nn/modules/head.py
+index 0b02eb3c6..38dc20e5b 100644
+--- a/ultralytics/nn/modules/head.py
++++ b/ultralytics/nn/modules/head.py
+@@ -4,6 +4,7 @@ Model head modules
+ """
+ 
+ import math
++import os
+ 
+ import torch
+ import torch.nn as nn
+@@ -26,6 +27,9 @@ class Detect(nn.Module):
+     shape = None
+     anchors = torch.empty(0)  # init
+     strides = torch.empty(0)  # init
++    class_subset = os.environ.get('VAISW_CLASSES')  # comma separated class ids to emit, unset emits all of them
++    class_subset = [int(c) for c in class_subset.split(',')] if class_subset else None
++    cropped = False  # whether cv3 has been reduced to class_subset, see crop_class_channels()
+ 
+     def __init__(self, nc=80, ch=()):  # detection layer
+         super().__init__()
+@@ -57,6 +61,8 @@ class Detect(nn.Module):
+             cls = x_cat[:, self.reg_max * 4:]
+         else:
+             box, cls = x_cat.split((self.reg_max * 4, self.nc), 1)
++        if self.class_subset is not None and not self.cropped:
++            cls = cls[:, self.class_subset]  # cv3 still holds every class, crop_class_channels() has not run
+         dbox = dist2bbox(self.dfl(box), self.anchors.unsqueeze(0), xywh=True, dim=1) * self.strides
+ 
+         if self.export and self.format in ('tflite', 'edgetpu'):
+@@ -69,6 +75,9 @@ class Detect(nn.Module):
+             dbox /= img_size
+ 
+         y = torch.cat((dbox, cls.sigmoid()), 1)
++        if os.environ.get('VAISW_WORKAROUND_NHWC_OUTPUT') != None: y = y.transpose(1, 2)
++        if os.environ.get('VAISW_WORKAROUND_NO_HIDDEN_STATES'):
++            return y
+         return y if self.export else (y, x)
+ 
+     def bias_init(self):
+@@ -80,6 +89,52 @@ class Detect(nn.Module):
+             a[-1].bias.data[:] = 1.0  # box
+             b[-1].bias.data[:m.nc] = math.log(5 / m.nc / (640 / s) ** 2)  # cls (.01 objects, 80 classes, 640 img)
+ 
++    def crop_class_channels(self):
++        """
++        Drops the rows of the last cv3 convolution that produce classes the head does not emit.
++
++        Output channels of a 1x1 convolution are independent, so the classes that are kept come out bit exact while
++        the work that produced the others is skipped, here and in every tensor the head writes afterwards. The two
++        3x3 convolutions in front cannot be cropped the same way: each of their output channels feeds every class
++        through the 1x1, and the activation in between rules out folding the reduction back into them.
++
++        Cropping is an optimization rather than the feature itself, so it is safe to skip: forward() falls back to
++        selecting the classes from the full output whenever the convolutions still carry them.
++        """
++        if self.class_subset is None or self.cropped:
++            return
++        idx = torch.tensor(self.class_subset)
++        for b in self.cv3:
++            b[-1].weight = nn.Parameter(b[-1].weight.detach()[idx], requires_grad=False)
++            b[-1].bias = nn.Parameter(b[-1].bias.detach()[idx], requires_grad=False)
++            b[-1].out_channels = len(self.class_subset)
++        self.nc = len(self.class_subset)
++        self.no = self.nc + self.reg_max * 4
++        self.cropped = True
++
++    @classmethod
++    def translate_class_filter(cls, classes):
++        """
++        Rewrites a list of class ids into the positions those classes occupy in the output of a subset head.
++
++        The postprocess filters on the class column produced by the NMS, which indexes the emitted classes rather
++        than the original ones as soon as `class_subset` drops some. Ids that the head no longer emits are removed
++        from the filter, so asking for one yields no detection instead of an unrelated class.
++        """
++        if cls.class_subset is None or classes is None:
++            return classes
++        classes = [classes] if isinstance(classes, int) else classes
++        return [cls.class_subset.index(c) for c in classes if c in cls.class_subset]
++
++    @classmethod
++    def restore_class_ids(cls, preds):
++        """Maps the class column of postprocessed predictions from subset positions back to original class ids."""
++        if cls.class_subset is not None:
++            ids = torch.tensor(cls.class_subset, device=preds[0].device, dtype=preds[0].dtype)
++            for pred in preds:
++                pred[:, 5] = ids[pred[:, 5].long()]
++        return preds
++
+ 
+ class Segment(Detect):
+     """YOLOv8 Segment head for segmentation models."""
+@@ -97,6 +152,8 @@ class Segment(Detect):
+ 
+     def forward(self, x):
+         """Return model outputs and mask coefficients if training, otherwise return outputs and mask coefficients."""
++        assert self.class_subset is None, 'Detect.class_subset is only supported on detection models, the segment ' \
++                                          'postprocess splits the output on the model class count'
+         p = self.proto(x[0])  # mask protos
+         bs = p.shape[0]  # batch size
+ 
+@@ -104,6 +161,8 @@ class Segment(Detect):
+         x = self.detect(self, x)
+         if self.training:
+             return x, mc, p
++        if os.environ.get('VAISW_WORKAROUND_NO_HIDDEN_STATES'):
++            return (torch.cat([x, mc], 1), (x, mc, p))
+         return (torch.cat([x, mc], 1), p) if self.export else (torch.cat([x[0], mc], 1), (x[1], mc, p))
+ 
+ 
+@@ -122,12 +181,16 @@ class Pose(Detect):
+ 
+     def forward(self, x):
+         """Perform forward pass through YOLO model and return predictions."""
++        assert self.class_subset is None, 'Detect.class_subset is only supported on detection models, the pose ' \
++                                          'postprocess splits the output on the model class count'
+         bs = x[0].shape[0]  # batch size
+         kpt = torch.cat([self.cv4[i](x[i]).view(bs, self.nk, -1) for i in range(self.nl)], -1)  # (bs, 17*3, h*w)
+         x = self.detect(self, x)
+         if self.training:
+             return x, kpt
+         pred_kpt = self.kpts_decode(bs, kpt)
++        if os.environ.get('VAISW_WORKAROUND_NO_HIDDEN_STATES'):
++            return torch.cat([x, pred_kpt], 1)
+         return torch.cat([x, pred_kpt], 1) if self.export else (torch.cat([x[0], pred_kpt], 1), (x[1], kpt))
+ 
+     def kpts_decode(self, bs, kpts):
+diff --git a/ultralytics/nn/tasks.py b/ultralytics/nn/tasks.py
+index 24153d244..101c50864 100644
+--- a/ultralytics/nn/tasks.py
++++ b/ultralytics/nn/tasks.py
+@@ -3,6 +3,9 @@
+ import contextlib
+ from copy import deepcopy
+ from pathlib import Path
++import os
++
++from packaging.version import Version
+ 
+ import torch
+ import torch.nn as nn
+@@ -124,6 +127,9 @@ class BaseModel(nn.Module):
+         Returns:
+             (nn.Module): The fused model is returned.
+         """
++        for m in self.model.modules():
++            if isinstance(m, Detect):
++                m.crop_class_channels()  # no-op unless the head was asked for a subset of the classes
+         if not self.is_fused():
+             for m in self.model.modules():
+                 if isinstance(m, (Conv, Conv2, DWConv)) and hasattr(m, 'bn'):
+@@ -524,6 +530,8 @@ def torch_safe_load(weight):
+                 'ultralytics.yolo.utils': 'ultralytics.utils',
+                 'ultralytics.yolo.v8': 'ultralytics.models.yolo',
+                 'ultralytics.yolo.data': 'ultralytics.data'}):  # for legacy 8.0 Classify and Pose models
++            if Version(torch.__version__) >= Version("2.6"):
++                return torch.load(file, weights_only=False, map_location='cpu'), file  # load
+             return torch.load(file, map_location='cpu'), file  # load
+ 
+     except ModuleNotFoundError as e:  # e.name is missing module name
+@@ -540,6 +548,8 @@ def torch_safe_load(weight):
+                        f"run a command with an official YOLOv8 model, i.e. 'yolo predict model=yolov8n.pt'")
+         check_requirements(e.name)  # install missing module
+ 
++        if Version(torch.__version__) >= Version("2.6"):
++            return torch.load(file, weights_only=False, map_location='cpu'), file  # load
+         return torch.load(file, map_location='cpu'), file  # load
+ 
+ 
+diff --git a/ultralytics/utils/metrics.py b/ultralytics/utils/metrics.py
+index 86560bcce..9e8369f6d 100644
+--- a/ultralytics/utils/metrics.py
++++ b/ultralytics/utils/metrics.py
+@@ -2,6 +2,7 @@
+ """
+ Model validation metrics
+ """
++import os
+ import math
+ import warnings
+ from pathlib import Path
+@@ -397,7 +398,10 @@ def compute_ap(recall, precision):
+     method = 'interp'  # methods: 'continuous', 'interp'
+     if method == 'interp':
+         x = np.linspace(0, 1, 101)  # 101-point interp (COCO)
+-        ap = np.trapz(np.interp(x, mrec, mpre), x)  # integrate
++        if os.environ.get('VAISW_NUMPY2'):
++            ap = np.trapezoid(np.interp(x, mrec, mpre), x)  # integrate
++        else:
++            ap = np.trapz(np.interp(x, mrec, mpre), x)  # integrate
+     else:  # 'continuous'
+         i = np.where(mrec[1:] != mrec[:-1])[0]  # points where x-axis (recall) changes
+         ap = np.sum((mrec[i + 1] - mrec[i]) * mpre[i + 1])  # area under curve
+diff --git a/ultralytics/utils/torch_utils.py b/ultralytics/utils/torch_utils.py
+index 0ea740887..c10ef5f82 100644
+--- a/ultralytics/utils/torch_utils.py
++++ b/ultralytics/utils/torch_utils.py
+@@ -10,6 +10,8 @@ from copy import deepcopy
+ from pathlib import Path
+ from typing import Union
+ 
++from packaging.version import Version
++
+ import numpy as np
+ import torch
+ import torch.distributed as dist
+@@ -436,7 +438,10 @@ def strip_optimizer(f: Union[str, Path] = 'best.pt', s: str = '') -> None:
+             strip_optimizer(f)
+         ```
+     """
+-    x = torch.load(f, map_location=torch.device('cpu'))
++    if Version(torch.__version__) >= Version("2.6"):
++        x = torch.load(f, weights_only=False, map_location=torch.device('cpu'))
++    else:
++        x = torch.load(f, map_location=torch.device('cpu'))
+     if 'model' not in x:
+         LOGGER.info(f'Skipping {f}, not a valid Ultralytics model.')
+         return

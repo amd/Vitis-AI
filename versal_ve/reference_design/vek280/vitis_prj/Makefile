@@ -108,9 +108,10 @@ $(LINK_OUTPUT):
 	#Remove existed bitstream file
 	@-[ -f "$(FPGA_INFO_FILE)" ] && $(RM) -f -r $$( cat $(FPGA_INFO_FILE) ) ; true
 
-	#Get IP specific bitstream file from npu_ip
-	@cp $(VAISW_HOME)/npu_ip/$(NPU_IP)/fpga_info_*.txt .
-	-@[ "$(NPU_IP2)" != "" ] && cp $(VAISW_HOME)/npu_ip/$(NPU_IP2)/fpga_info_*.txt .
+	#Get IP specific bitstream file from npu_ip (staged into package_ip/ for IP fpga_info constraint)
+	@mkdir -p $(ABS_PATH)/package_ip
+	@cp $(VAISW_HOME)/npu_ip/$(NPU_IP)/fpga_info_*.txt $(ABS_PATH)/package_ip/
+	-@[ "$(NPU_IP2)" != "" ] && cp $(VAISW_HOME)/npu_ip/$(NPU_IP2)/fpga_info_*.txt $(ABS_PATH)/package_ip/
 
 	#Get IP specific constraints from npu_ip (referenced relatively by the merged system.cfg; first IP only, matching config_merger)
 	#Also creates link/ so config_merger.py / nmu_merger.py can write system.cfg and place_pl_nmu.tcl
@@ -198,3 +199,4 @@ clean:
 	$(RM) -r package/_x package/*.log package/.Xil package/.ipcache package/.crashReporter package/hw_outputs package/hw_outputs_unpatched package/*.summary package/*.xclbin
 	$(RM) -r link/example_design_link.xsa.link_summary package/x_plus_ml_unpatched.xclbin.package_summary
 	$(RM) -r link/constraints link/system.cfg link/place_pl_nmu.tcl link/reports
+	$(RM) -r package_ip/fpga_info_*.txt

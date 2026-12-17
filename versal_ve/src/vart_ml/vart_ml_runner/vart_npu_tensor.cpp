@@ -87,6 +87,14 @@ std::string_view to_string(MemoryLayout value) noexcept
 		return "NC4HW4";
 	case MemoryLayout::NC8HW8:
 		return "NC8HW8";
+	case MemoryLayout::NCHWC4:
+		return "NCHWC4";
+	case MemoryLayout::NCHWC8:
+		return "NCHWC8";
+	case MemoryLayout::NCC4HW:
+		return "NCC4HW";
+	case MemoryLayout::NCC8HW:
+		return "NCC8HW";
 	case MemoryLayout::HCWNC4:
 		return "HCWNC4";
 	case MemoryLayout::HCWNC8:
@@ -193,9 +201,10 @@ static bool validate_npu_tensor_info(const NpuTensorInfo& info)
 		ok = false;
 	}
 
-	if (info.size == 0 || info.size_in_bytes == 0)
+	if (info.size == 0 || info.size_in_bytes == 0 || info.allocation_size_in_bytes == 0)
 	{
-		err_msg += "Both tensor size (number of elements) and tensor size_in_bytes (total memory in bytes) "
+		err_msg += "Tensor size (number of elements), size_in_bytes (logical data size) and "
+		           "allocation_size_in_bytes (backing-buffer size) "
 		           "must be non-zero to ensure the tensor is properly allocated and valid for computation "
 		           "and memory operations.\n";
 		ok = false;
@@ -228,11 +237,22 @@ void NpuTensorPriv::validate_and_initialize()
 
 	if (memory_type_ == MemoryType::UNKNOWN)
 		throw std::runtime_error("MemoryType cannot be UNKNOWN");
-	else if (memory_type_ == MemoryType::DMA_FD)
-		throw std::runtime_error("MemoryType DMA_FD is not supported");
+	else if (memory_type_ == MemoryType::DMA_FD && !npu_is_xrt_en())
+		throw std::runtime_error("MemoryType DMA_FD is supported only with the XRT backend");
 
 	if (!validate_npu_tensor_info(info_))
 		throw std::runtime_error("Invalid NpuTensorInfo provided");
+
+	if (memory_type_ == MemoryType::DMA_FD)
+	{
+		// Copy the integer, not the descriptor ownership. Never close the caller's FD.
+		const int dma_fd = *static_cast<const int*>(buffer_.get());
+		buffer_          = std::make_shared<int>(dma_fd);
+		void* imported   = npu_import_dma_buf(dma_fd, info_.allocation_size_in_bytes);
+		if (!imported)
+			throw std::runtime_error("Failed to import DMA-BUF for tensor: " + info_.name);
+		imported_buffer_ = std::shared_ptr<void>(imported, [](void* bo) { npu_free(bo); });
+	}
 
 	if ((info_.tensor_type == TensorType::HW) && (memory_type_ == MemoryType::USER_POINTER_CMA))
 		/* Hardware TensorType is not supported with User Pointer CMA MemoryType */
@@ -263,6 +283,7 @@ void NpuTensorInfo::print() const
 	vart_ml_log(LOG_INFO, "\n");
 	vart_ml_log(LOG_INFO, "  Size:                 %zu\n", size);
 	vart_ml_log(LOG_INFO, "  Size in Bytes:        %zu\n", size_in_bytes);
+	vart_ml_log(LOG_INFO, "  Allocation in Bytes:  %zu\n", allocation_size_in_bytes);
 	vart_ml_log(LOG_INFO, "\n");
 }
 
@@ -330,11 +351,7 @@ void* NpuTensor::get_virtual_address()
 	switch (priv_->memory_type_)
 	{
 	case MemoryType::DMA_FD:
-		/* Virtual address retrieval is not supported for DMA_FD */
-		vart_ml_log_err_msg(vart_ml_error::DEVICE_UNEXPECTED_ARG_VALUE,
-		                    "get_virtual_address() is unsupported for DMA_FD tensor '%s'.\n",
-		                    priv_->info_.name.c_str());
-		return nullptr;
+		return npu_get_ddr_vaddr_from_vaddr(priv_->imported_buffer_.get());
 
 	case MemoryType::XRT_BO:
 		return npu_get_ddr_vaddr_from_vaddr(priv_->buffer_.get());
@@ -356,11 +373,7 @@ const void* NpuTensor::get_virtual_address() const
 	switch (priv_->memory_type_)
 	{
 	case MemoryType::DMA_FD:
-		/* Virtual address retrieval is not supported for DMA_FD */
-		vart_ml_log_err_msg(vart_ml_error::DEVICE_UNEXPECTED_ARG_VALUE,
-		                    "get_virtual_address() const is unsupported for DMA_FD tensor '%s'.\n",
-		                    priv_->info_.name.c_str());
-		return nullptr;
+		return npu_get_ddr_vaddr_from_vaddr(priv_->imported_buffer_.get());
 
 	case MemoryType::XRT_BO:
 		return npu_get_ddr_vaddr_from_vaddr(priv_->buffer_.get());
@@ -379,12 +392,17 @@ uint64_t NpuTensor::get_physical_address() const
 		return 0;
 	}
 
-	/* Physical address retrieval is supported only for MemoryType::XRT_BO */
+	if (priv_->cached_physical_address_ != 0)
+		return priv_->cached_physical_address_;
+
+	/* DMA-BUF tensors resolve addresses through their imported XRT BO. */
+	if (MemoryType::DMA_FD == priv_->memory_type_)
+		return npu_get_phy_addr_from_ddr_vaddr(priv_->imported_buffer_.get());
 	if (MemoryType::XRT_BO == priv_->memory_type_)
 		return npu_get_phy_addr_from_ddr_vaddr(priv_->buffer_.get());
 
 	vart_ml_log_err_msg(vart_ml_error::DEVICE_UNEXPECTED_ARG_VALUE,
-	                    "get_physical_address() is unsupported for non-XRT_BO tensor '%s'.\n",
+	                    "get_physical_address() is unsupported for this memory type in tensor '%s'.\n",
 	                    priv_->info_.name.c_str());
 	return 0;
 }
@@ -415,14 +433,15 @@ void NpuTensor::sync_buffer(void) const
 		return;
 	}
 
-	if (!priv_->is_wrapped_)
+	if (!priv_->is_wrapped_ || priv_->memory_type_ == MemoryType::DMA_FD)
 	{
 		if (priv_->buffer_.get())
 		{
+			void* bo = priv_->imported_buffer_ ? priv_->imported_buffer_.get() : priv_->buffer_.get();
 			if (TensorDirection::INPUT == priv_->info_.direction)
-				npu_sync_buffer_to_device(priv_->buffer_.get());
+				npu_sync_buffer_to_device(bo);
 			else
-				npu_sync_buffer_from_device(priv_->buffer_.get());
+				npu_sync_buffer_from_device(bo);
 		}
 		else
 		{
@@ -468,9 +487,7 @@ int NpuTensor::export_buffer() const
 		return npu_export_buffer(priv_->buffer_.get());
 
 	case MemoryType::DMA_FD:
-		vart_ml_log_err_msg(vart_ml_error::DEVICE_UNEXPECTED_ARG_VALUE,
-		                    "export_buffer() failed: MemoryType DMA_FD is not supported.\n");
-		return -1;
+		return *static_cast<const int*>(priv_->buffer_.get());
 
 	case MemoryType::USER_POINTER_CMA:
 		vart_ml_log_err_msg(vart_ml_error::DEVICE_UNEXPECTED_ARG_VALUE,

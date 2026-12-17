@@ -82,9 +82,9 @@ int main(int argc, char* argv[])
 	auto runner =
 	    vart::RunnerFactory::create_runner(vart::RunnerType::VAIML, options.snapshots[0], runner_options);
 
-	float accuracy[2] = { 0, 0 };
+	std::pair<float, float> accuracy{ 0, 0 };
 
-	err = read_images_options(options, runner->get_batch_size());
+	err = read_images_options(options, runner->get_batch_size(vart::TensorDirection::INPUT));
 	if (err)
 		return err;
 
@@ -192,10 +192,12 @@ int main(int argc, char* argv[])
 
 		if (!use_dummy_image)
 		{
+			cpu_buffer_pool cpu_buffers;
+
 			auto cpuInputTensors =
-			    allocate_tensor_buffers(runner, vart::TensorDirection::INPUT, options.batchSize);
-			auto cpuOutputTensors =
-			    allocate_tensor_buffers(runner, vart::TensorDirection::OUTPUT, options.batchSize);
+			    allocate_tensor_buffers(runner, vart::TensorDirection::INPUT, options.batchSize, cpu_buffers);
+			auto cpuOutputTensors = allocate_tensor_buffers(
+			    runner, vart::TensorDirection::OUTPUT, options.batchSize, cpu_buffers);
 
 			size_t img_idx = (iter * options.batchSize) % options.images_paths.size();
 

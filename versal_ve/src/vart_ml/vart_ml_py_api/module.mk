@@ -13,8 +13,8 @@
 # limitations under the License.
 #
 
-# in petalinux, OECORE_TARGET_ARCH will be set and in the native build
-# it will not be set. We install only a single python version for petalinux.
+# in a Yocto build, OECORE_TARGET_ARCH will be set and in the native build
+# it will not be set. We install only a single python version for the Yocto build.
 ifdef OECORE_TARGET_ARCH
 
 PY_VERSION := $(shell python3 -c 'import sys; print(f"{sys.version_info[0]}{sys.version_info[1]:02d}")')
@@ -53,10 +53,10 @@ py_DEPS := $(py_OBJS:.o=.d)
 $(py_OBJS): CXXFLAGS += -fPIC
 $(py_OBJS): CPPFLAGS += $(PY_CPP_FLAGS)
 
-vart_ml_py_api/$(py_LIB): LDFLAGS += -shared -Lvart_ml_runner -Lonnx_runner
+vart_ml_py_api/$(py_LIB): LDFLAGS += -shared -Lvart_ml_runner -Lonnx_runner -Lkernel_runner
 vart_ml_py_api/$(py_LIB): LDLIBS  := -lio -lnpu_runner
-vart_ml_py_api/$(py_LIB): LDLIBS  += -lvart_ml_runner -lonnx_runner
-vart_ml_py_api/$(py_LIB): $(io_TARGETS) $(runner_TARGET) $(ONNX_TARGET) $(NPU_TARGET)
+vart_ml_py_api/$(py_LIB): LDLIBS  += -lvart_ml_runner -lonnx_runner -lkernel_runner
+vart_ml_py_api/$(py_LIB): $(io_TARGETS) $(runner_TARGET) $(ONNX_TARGET) $(KERNEL_TARGET) $(NPU_TARGET)
 vart_ml_py_api/$(py_LIB): $(py_OBJS)
 	$(CXX) $(LDFLAGS) $(py_OBJS) $(LDLIBS) -o $@
 
@@ -83,10 +83,10 @@ $$(py$(1)_OBJS): CPPFLAGS += $(shell python$(1) -m pybind11 --includes)
 $$(py$(1)_OBJS): vart_ml_py_api/%.o.$(1): vart_ml_py_api/%.cpp
 	$(CXX) $$(CXXFLAGS) $$(CPPFLAGS) -c -o $$@ $$<
 
-$$(py$(1)_LIB): LDFLAGS += -shared -Lvart_ml_runner -Lonnx_runner
+$$(py$(1)_LIB): LDFLAGS += -shared -Lvart_ml_runner -Lonnx_runner -Lkernel_runner
 $$(py$(1)_LIB): LDLIBS  := -lio -lnpu_runner
-$$(py$(1)_LIB): LDLIBS  += -lvart_ml_runner -lonnx_runner
-$$(py$(1)_LIB): $(io_TARGETS) $(runner_TARGET) $(ONNX_TARGET) $(NPU_TARGET)
+$$(py$(1)_LIB): LDLIBS  += -lvart_ml_runner -lonnx_runner -lkernel_runner
+$$(py$(1)_LIB): $(io_TARGETS) $(runner_TARGET) $(ONNX_TARGET) $(KERNEL_TARGET) $(NPU_TARGET)
 $$(py$(1)_LIB): $$(py$(1)_OBJS)
 	$(CXX) $$(LDFLAGS) $$(py$(1)_OBJS) $$(LDLIBS) -o $$@
 endef

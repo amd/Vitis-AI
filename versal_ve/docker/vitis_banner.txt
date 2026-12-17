@@ -10,5 +10,5 @@ __      ___ _   _                   _____
 [0m
 ==========================================
 
-Vitis AI version: 6.3
+Vitis AI version: 6.4
 Docker Image Version: Ubuntu:24.04

@@ -6,7 +6,7 @@
 
 DEFAULT_NPU_IP=VE2802_NPU_IP_O00_A304_M3
 DEFAULT_NPU_TAIL=NPU_TAIL_YOLO_V5
-PACKAGE_PREFIX=vitis_ai_V6.3
+PACKAGE_PREFIX=vitis_ai_V6.4
 
 if [ ${BASH_SOURCE[0]} == $0 ]; then
 	echo "ERROR: You must source this script"
