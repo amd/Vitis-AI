@@ -64,7 +64,7 @@ container**. Launch it *before* quantizing/compiling, mounting this cookbook int
 container (adjust the license dir and `REPOSITORY:TAG` for your install):
 
 ```bash
-docker run -it --rm --network host \
+docker run -it --rm --ulimit stack=-1:-1 --network host \
     -v </yourLicenseDir>:/usr/licenses \
     -v <path>/<to>/cookbook:/cookbook \
     <Docker REPOSITORY:TAG> bash
@@ -80,6 +80,16 @@ Before quantizing, make the working directory writable (the container writes the
 
 ```bash
 chmod -R a+w yolov8n
+```
+
+**Install additional dependencies for quantization:**
+
+`quantize.py` only needs AMD Quark, `onnxruntime`, `onnx`, `numpy`, and OpenCV
+(`cv2`). It does not import `ultralytics`. If `cv2` is missing in the container,
+install it before running quantization:
+
+```bash
+python3 -m pip install opencv-python-headless
 ```
 
 ### Target board (run inference)
@@ -98,7 +108,7 @@ and set `LD_LIBRARY_PATH` for the runtime libraries:
 
 ```bash
 # program the PL + AIE overlay (mandatory before any AI/ML app):
-sudo fpgautil -b ./overlay/vpl_gen_fixed_pld.pdi -o ./overlay/pl_aiarm.dtbo
+sudo fpgautil -b ./overlay/x_plus_ml.pdi -o ./overlay/x_plus_ml.dtbo
 
 # runtime libraries (FlexML / VOE / VART):
 export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi:/usr/lib/python3.12/site-packages/vart_ml/lib/
@@ -215,7 +225,6 @@ ml_vart --app-config vart_config.json --dry-run --runs 100
 
 > **Note:** `--dry-run` does not use `input.bin`. To run inference with the generated input, remove `--dry-run` from the command.
 
-For more details on running the models with the ml_vart app, see ``versal_2ve/examples/cpp_examples/ml_vart``
 ---
 
 ## 6. Evaluate model accuracy

@@ -10,9 +10,8 @@
             "vaiml_config": {
                 "keep_outputs": true,
                 "device": "ve2",
-                "optimize_level": 4,
+                "optimize_level": 3,
                 "backend_args": "flatten-hierarchical-concat=true",
-                "aiecompiler_args": "--x86sim-as-shared-library=false --compile-for-x86sim=true",
                 "fe_experiment": "match-siluopt=1 tsg-config=tsg_config.json",
                 "logging_level": "info",
                 "threshold_gops_percent": 20,

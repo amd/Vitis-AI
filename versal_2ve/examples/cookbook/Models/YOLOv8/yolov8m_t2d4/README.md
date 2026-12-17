@@ -69,7 +69,7 @@ this cookbook into the container (adjust the license dir and `REPOSITORY:TAG` fo
 your install):
 
 ```bash
-docker run -it --rm --network host \
+docker run -it --rm --ulimit stack=-1:-1 --network host \
     -v </yourLicenseDir>:/usr/licenses \
     -v <path>/<to>/cookbook:/cookbook \
     <Docker REPOSITORY:TAG> bash
@@ -83,16 +83,13 @@ are provided by this Docker image.
 
 **Install additional dependencies for quantization:**
 
-Before running quantization, install the required Python packages inside the Docker
-container:
+`quantize.py` only needs AMD Quark, `onnxruntime`, `onnx`, `numpy`, and OpenCV
+(`cv2`). It does not import `ultralytics`. If `cv2` is missing in the container,
+install it before running quantization:
 
 ```bash
-# Install ultralytics and dependencies
-python3 -m pip install ultralytics --no-deps
+python3 -m pip install opencv-python-headless
 ```
-
-The `--no-deps` flag prevents pip from installing conflicting dependency versions that
-might interfere with the Docker environment's pre-installed packages.
 
 ### Target board (run inference)
 
@@ -110,10 +107,10 @@ and set `LD_LIBRARY_PATH` for the runtime libraries:
 
 ```bash
 # program the PL + AIE overlay (mandatory before any AI/ML app):
-sudo fpgautil -b ./overlay/vpl_gen_fixed_pld.pdi -o ./overlay/pl_aiarm.dtbo
+sudo fpgautil -b ./overlay/x_plus_ml.pdi -o ./overlay/x_plus_ml.dtbo
 
 # runtime libraries (FlexML / VOE / VART):
-export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi
+export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi:/usr/lib/python3.12/site-packages/vart_ml/lib/
 ```
 
 See the Vitis AI Gen2 *Quick Start Guide* and the
@@ -155,12 +152,25 @@ The optimizer simplifies the DFL decode tail (distance2bbox) via k-means
 clustering on the DFL softmax weights, replacing the full box-decoding
 Conv→Softmax→MatMul chain with a single optimized Conv with clustered weights.
 
+The optimizer also splits each C2f `cv1` convolution into two halves. It accepts
+both forms of the C2f chunk that PyTorch exports:
+
+- PyTorch 2.14 and earlier export one `Split(axis=1)` per C2f block.
+- PyTorch 2.15 and later export two channel `Slice` nodes (`[0:h)` and `[h:2h)`)
+  instead of the `Split`.
+
+Both exports produce the same optimized model. The log reports which form it found,
+for example with PyTorch 2.15:
+
+```
+[cv1split] 8 C2f cv1 split site(s) (0 Split, 8 Slice-pair)
+```
+
 ---
 
 ## 3. Quantize the model
 
-Run this **inside the Vitis AI Docker container** (see Section 0 — launch Docker first
-and install the additional dependencies).
+Run this **inside the Vitis AI Docker container** (see Section 0 — launch Docker first).
 
 ### Step 1: Prepare calibration dataset
 
@@ -280,24 +290,20 @@ Before running inference, you need to generate the hardware-ready input binary
 INT8 NHWC format with proper channel padding and replicates it for data
 parallelism.
 
-If you don't already have an `ifm_0.npy` file, create one first:
-
-```python
-import numpy as np
-# Create a random FP32 input in NCHW format [1, 3, 640, 640]
-rng = np.random.default_rng(0)
-data = rng.random((1, 3, 640, 640), dtype=np.float32) * 255.0
-np.save("ifm_0.npy", data)
-print(f"Saved ifm_0.npy with shape {data.shape}")
-```
-
-Then generate the hardware-ready binary. Run this in a Python environment with `onnx` and `numpy` installed (you can use the `export_venv` from Section 0):
+Run both steps below in this model directory, in a Python environment with `onnx`
+and `numpy` installed (you can use the `export_venv` from Section 0), **after
+compilation (Section 4) has finished**: `make_board_ifm.py` reads the compiled
+input buffer layout from `flexmlrt-hsi.json` under `--cache-dir`.
 
 ```bash
 # Activate the export_venv (or any venv with onnx and numpy)
 source export_venv/bin/activate
 
-# Generate the hardware-ready input binary
+# Step 1: create the FP32 input ifm_0.npy (a random NCHW [1, 3, 640, 640] array).
+# Skip this if you already have an ifm_0.npy, for example a preprocessed image.
+python3 -c "import numpy as np; data = np.random.default_rng(0).random((1, 3, 640, 640), dtype=np.float32) * 255.0; np.save('ifm_0.npy', data); print('Saved ifm_0.npy with shape', data.shape)"
+
+# Step 2: generate the hardware-ready input binary
 python3 make_board_ifm.py \
     ifm_0.npy \
     yolov8m_int8.onnx \
@@ -312,27 +318,27 @@ This script performs the following transformations:
 2. **Extract quantization parameters**: Reads scale and zero_point from the first `QuantizeLinear` node in `yolov8m_int8.onnx`
 3. **Quantize to INT8**: Applies the formula `int8_value = clip(round(fp32_value / scale) + zero_point, int8_min, int8_max)`
 4. **Transpose to NHWC**: Converts from `[N, C, H, W]` to `[N, H, W, C]` layout
-5. **Apply channel padding**: Pads the channel dimension from 3 to 4 (align=4) for NPU hardware alignment, filling with zero_point value
+5. **Apply channel padding**: Pads the channel dimension from 3 to the channel alignment of the compiled input buffer (8 for this model), filling with the zero_point value
 6. **Replicate for data parallelism**: Creates 4 copies of the input (one per data-parallel stream) for `dp_size=4`
-7. **Write binary**: Saves the contiguous binary array to `ifm_0.bin`
+7. **Write binary**: Saves the contiguous binary array to `ifm_0.bin`. The script refuses to write the file if its size does not match the compiled input buffer.
 
 **Output format:**
 ```
-saved ifm_0.bin  (1, 640, 640, 4) int8  align=4  3276800 B/slot x dp=4 = 13107200 B
+saved ifm_0.bin  (1, 640, 640, 8) int8  align=8  3276800 B/slot x dp=4 = 13107200 B
 ```
 
 **Understanding the output:**
-- **Shape**: `(1, 640, 640, 4)` = batch=1, height=640, width=640, channels=4 (3 RGB + 1 padding)
+- **Shape**: `(1, 640, 640, 8)` = batch=1, height=640, width=640, channels=8 (3 RGB + 5 padding)
 - **Data type**: `int8` (signed 8-bit integer)
-- **Alignment**: `align=4` means channels are padded to multiples of 4
-- **Per-slot size**: `3,276,800 bytes` = 1 × 640 × 640 × 4 × 1 byte (single image)
+- **Alignment**: `align=8` means channels are padded to multiples of 8
+- **Per-slot size**: `3,276,800 bytes` = 1 × 640 × 640 × 8 × 1 byte (single image)
 - **Total size**: `13,107,200 bytes` = 3,276,800 × 4 (replicated 4 times for dp_size=4)
 - **Memory layout**: Contiguous NHWC INT8 array, ready for direct DMA to NPU
 
 **Why this format?**
 - **INT8**: Matches the quantized model's input data type
 - **NHWC**: NPU hardware expects height-width-channel layout (not NCHW)
-- **Channel padding**: NPU processes channels in groups of 4 for efficiency
+- **Channel padding**: The compiled input buffer expects channels padded to a multiple of 8
 - **Replication**: Data parallelism (dp_size=4) requires 4 copies of the input, one for each parallel stream
 - **No host conversion**: The `x_plus_ml_vart` runtime reads this binary directly without any preprocessing, minimizing latency
 
@@ -343,11 +349,12 @@ board setup (see Section 0 — `scp` the dir, then program the overlay and set
 `LD_LIBRARY_PATH`):
 
 ```bash
-x_plus_ml_vart --app-config app_1model.json --runs 1000
+x_plus_ml_vart --app-config app_1model.json --runs 1000 --benchmark
 ```
 
 `app_1model.json` points at the compiled `.rai` and feeds the quantized input
-`ifm_0.bin`.
+`ifm_0.bin`. The `--benchmark` flag prints the performance table. Without it,
+`x_plus_ml_vart` runs the frames but reports no latency.
 
 For more details on running models with the `x_plus_ml_vart` app, see the
 Vitis AI documentation for x_plus_ml_vart usage.
@@ -397,17 +404,22 @@ terminal** in the `export_venv` environment (install additional dependencies
 if needed):
 
 ```bash
-python -m pip install pycocotools tqdm ultralytics==8.3.241--no-deps
+python -m pip install pycocotools tqdm pyyaml
+python -m pip install ultralytics==8.3.241 --no-deps
 python3 evaluate.py \
     --model yolov8m_int8.onnx \
     --coco_dataset <path/to/coco/dir> \
     --device cpu-int8-fp32
 ```
 
-NPU (VitisAI Execution Provider) — run on the **target board**:
+NPU (VitisAI Execution Provider) — run on the **target board**. `evaluate.py`
+imports `torch`, so install the CPU build of PyTorch on the board if it is not
+already present:
 
 ```bash
-python -m pip install pycocotools tqdm ultralytics==8.3.241 --no-deps
+python3 -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+python3 -m pip install pycocotools tqdm
+python3 -m pip install ultralytics==8.3.241 --no-deps
 python3 evaluate.py \
     --model yolov8m_int8.onnx \
     --coco_dataset <path/to/coco/dir> \
@@ -446,7 +458,6 @@ balancing accuracy and speed. Key characteristics:
 - **Architecture**: CSPDarknet backbone + PAN neck + decoupled head
 - **Parameters**: ~25M
 - **FLOPs**: ~80 GFLOPs (at 640x640)
-- **COCO mAP**: ~50.2 (FP32 baseline)
 
 The model is optimized for NPU deployment with:
 - DFL decode tail simplification

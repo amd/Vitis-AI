@@ -65,12 +65,26 @@ def prune(graph, keep_outputs):
     graph.initializer.extend(ki)
 
 
-def find_cv1_sites(graph):
-    prod = {o: n for n in graph.node for o in n.output}
-    inits = {i.name for i in graph.initializer}
-    consumers = collections.Counter(i for n in graph.node for i in n.input)
+def _const_ints(name, init_map, const_map):
+    """Flat int list of a constant tensor (initializer or Constant node), else None."""
+    if name in init_map:
+        return nh.to_array(init_map[name]).reshape(-1).tolist()
+    c = const_map.get(name)
+    if c is not None:
+        v = get_attr(c, "value")
+        if v is not None:
+            return nh.to_array(v).reshape(-1).tolist()
+        v = get_attr(c, "value_ints")
+        if v is not None:
+            return list(v)
+    return None
 
-    sites = []
+
+def _split_cuts(graph, init_map):
+    """C2f chunk exported as one Split(axis=1) into two equal halves (torch <= 2.14).
+
+    Yields (source tensor, (lo_out, hi_out), [cut nodes], channel width or None).
+    """
     for split in graph.node:
         if split.op_type != "Split" or len(split.output) != 2:
             continue
@@ -78,13 +92,57 @@ def find_cv1_sites(graph):
             continue
 
         sizes = get_attr(split, "split")
-        if sizes is None and len(split.input) > 1 and split.input[1] in inits:
-            t = next(i for i in graph.initializer if i.name == split.input[1])
-            sizes = nh.to_array(t).tolist()
+        if sizes is None and len(split.input) > 1 and split.input[1] in init_map:
+            sizes = nh.to_array(init_map[split.input[1]]).tolist()
         if sizes is not None and len(set(sizes)) != 1:
             continue
+        width = sum(sizes) if sizes is not None else None
+        yield split.input[0], (split.output[0], split.output[1]), [split], width
 
-        mul = prod.get(split.input[0])
+
+def _slice_cuts(graph, init_map, const_map):
+    """C2f chunk exported as two channel Slices [0:h) + [h:2h) (torch >= 2.15 dynamo).
+
+    Yields (source tensor, (lo_out, hi_out), [cut nodes], channel width 2h).
+    """
+    by_src = collections.defaultdict(list)
+    for n in graph.node:
+        if n.op_type != "Slice" or len(n.input) < 4:
+            continue
+        starts, ends, axes = (_const_ints(t, init_map, const_map) for t in n.input[1:4])
+        steps = ([1] if len(n.input) < 5 or not n.input[4]
+                 else _const_ints(n.input[4], init_map, const_map))
+        if None in (starts, ends, axes, steps):
+            continue
+        # cv1 output is NCHW, so the channel axis is 1 (== -3 for rank 4)
+        if len(axes) != 1 or axes[0] not in (1, -3) or steps != [1]:
+            continue
+        by_src[n.input[0]].append((starts[0], ends[0], n))
+
+    for src, cuts in by_src.items():
+        if len(cuts) != 2:
+            continue
+        (lo_s, lo_e, lo), (hi_s, hi_e, hi) = sorted(cuts, key=lambda c: c[0])
+        h = lo_e
+        # [0:h) and [h:end) with end >= 2h (exact, or clamped like INT64_MAX)
+        if lo_s != 0 or h <= 0 or hi_s != h or hi_e < 2 * h:
+            continue
+        yield src, (lo.output[0], hi.output[0]), [lo, hi], 2 * h
+
+
+def find_cv1_sites(graph):
+    prod = {o: n for n in graph.node for o in n.output}
+    init_map = {i.name: i for i in graph.initializer}
+    const_map = {n.output[0]: n for n in graph.node
+                 if n.op_type == "Constant" and n.output}
+    consumers = collections.Counter(i for n in graph.node for i in n.input)
+
+    cuts = (list(_split_cuts(graph, init_map))
+            + list(_slice_cuts(graph, init_map, const_map)))
+
+    sites = []
+    for src, cut_outs, cut_nodes, width in cuts:
+        mul = prod.get(src)
         if mul is None or mul.op_type != "Mul" or len(mul.input) != 2:
             continue
         sig = next((prod.get(i) for i in mul.input
@@ -94,18 +152,22 @@ def find_cv1_sites(graph):
         conv = prod.get(sig.input[0])
         if conv is None or conv.op_type != "Conv" or len(conv.input) < 3:
             continue
-        if conv.input[1] not in inits or conv.input[2] not in inits:
+        if conv.input[1] not in init_map or conv.input[2] not in init_map:
             continue
-        if consumers[mul.output[0]] != 1 or consumers[sig.output[0]] != 1:
+        # the SiLU output must feed only the cut (1 Split, or the 2 Slices)
+        if consumers[mul.output[0]] != len(cut_nodes) or consumers[sig.output[0]] != 1:
             continue
         if consumers[conv.output[0]] != 2:
             continue
-        sites.append((split, mul, sig, conv))
+        # the two halves must cover exactly the cv1 output channels
+        if width is not None and init_map[conv.input[1]].dims[0] != width:
+            continue
+        sites.append((cut_nodes, cut_outs, mul, sig, conv))
     return sites
 
 
 def split_one(graph, site, inits):
-    split, mul, sig, conv = site
+    cut_nodes, cut_outs, mul, sig, conv = site
     nm = conv.name
     prefix = nm.rsplit("/cv1/", 1)[0] if "/cv1/" in nm else nm.rsplit("/", 1)[0]
 
@@ -132,7 +194,7 @@ def split_one(graph, site, inits):
                                           name="%s/act/Mul" % p))
         outs.append(mout)
 
-    remap = {split.output[0]: outs[0], split.output[1]: outs[1]}
+    remap = {cut_outs[0]: outs[0], cut_outs[1]: outs[1]}
     for n in graph.node:
         for k, i in enumerate(n.input):
             if i in remap:
@@ -140,17 +202,20 @@ def split_one(graph, site, inits):
     for o in graph.output:
         if o.name in remap:
             o.name = remap[o.name]
-    return new_nodes, new_inits, {split.name, mul.name, sig.name, conv.name}
+    return (new_nodes, new_inits,
+            {n.name for n in cut_nodes} | {mul.name, sig.name, conv.name})
 
 
 def apply_cv1split(model):
     g = model.graph
     inits = {i.name: i for i in g.initializer}
     sites = find_cv1_sites(g)
-    print("[cv1split] %d C2f cv1 split site(s)" % len(sites))
+    n_slice = sum(1 for s in sites if s[0][0].op_type == "Slice")
+    print("[cv1split] %d C2f cv1 split site(s) (%d Split, %d Slice-pair)"
+          % (len(sites), len(sites) - n_slice, n_slice))
     if not sites:
-        sys.exit("[cv1split] no sites found -- no C2f Split fed by a SiLU. Already "
-                 "split, or exported differently?")
+        sys.exit("[cv1split] no sites found -- no C2f Split / Slice pair fed by a "
+                 "SiLU. Already split, or exported differently?")
 
     all_new, all_init, dead = [], [], set()
     for site in sites:
@@ -336,3 +401,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

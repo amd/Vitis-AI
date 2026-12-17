@@ -139,7 +139,7 @@ scp -r Models/<model_name> amd-edf@<TARGET_IP>:~/
 On the target board, program the overlay and set library paths:
 
 ```bash
-sudo fpgautil -b ./overlay/vpl_gen_fixed_pld.pdi -o ./overlay/pl_aiarm.dtbo
+sudo fpgautil -b ./overlay/x_plus_ml.pdi -o ./overlay/x_plus_ml.dtbo
 
 export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi:/usr/lib/python3.12/site-packages/vart_ml/lib/
 ```
@@ -198,7 +198,7 @@ cookbook/
 ## Additional Resources
 
 ### Vitis AI Gen2 Documentation
-- [Vitis AI 6.2 User Guide for Versal AI Edge Series Gen2](https://vitisai.docs.amd.com/projects/gen2/en/latest/index.html) - Main documentation
+- [Vitis AI User Guide for Versal AI Edge Series Gen2](https://vitisai.docs.amd.com/projects/gen2/en/latest/index.html) - Main documentation
 
 ### Setup and Installation
 - [Software Setup](https://vitisai.docs.amd.com/projects/gen2/en/latest/docs/setup_and_installation/software_setup.html) - VEK385 board setup, boot images, environment configuration

@@ -6,11 +6,5 @@
             "ai-analyzer-profiling": false
         }
     },
-    "ifms-config": [
-        {
-            "name": "data_QuantizeLinear_Output",
-            "file": "input.bin"
-        }
-    ],
     "ofms-dir": "output"
 }
