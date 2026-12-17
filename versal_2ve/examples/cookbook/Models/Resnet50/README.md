@@ -221,9 +221,9 @@ imagenet-1k/
 └── val_data/<wnid>/*.JPEG        # queries (WNID subfolders = class labels)
 ```
 
-> On this system the val split is already available at
-> `../../../datasets/imagenet-1k/val_data/<wnid>/*.JPEG` (used in the commands
-> below), so no download is needed to reproduce the baseline.
+In the commands below, replace `<imagenet-1k>` with the path to the
+`imagenet-1k/` directory you prepared above (the one that contains
+`val_data/`).
 
 ### Run the evaluation
 
@@ -233,7 +233,7 @@ NPU (VitisAI Execution Provider), **on the board**:
 python3 -m pip install pillow tqdm torch torchvision
 python3 evaluate.py \
     --model models/resnet50-v1-12_quantized.onnx \
-    --data ../../../datasets/imagenet-1k/val_data \
+    --data <imagenet-1k>/val_data \
     --target=npu \
     --cache_key resnet50-v1-12_quantized
 ```
