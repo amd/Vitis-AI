@@ -48,7 +48,7 @@ container**. Launch it *before* compiling, mounting this cookbook into the
 container (adjust the license dir and `REPOSITORY:TAG` for your install):
 
 ```bash
-docker run -it --rm --network host \
+docker run -it --rm --ulimit stack=-1:-1 --network host \
     -v </yourLicenseDir>:/usr/licenses \
     -v <path>/<to>/cookbook:/cookbook \
     <Docker REPOSITORY:TAG> bash
@@ -76,10 +76,10 @@ and set `LD_LIBRARY_PATH` for the runtime libraries:
 
 ```bash
 # program the PL + AIE overlay (mandatory before any AI/ML app):
-sudo fpgautil -b ./overlay/vpl_gen_fixed_pld.pdi -o ./overlay/pl_aiarm.dtbo
+sudo fpgautil -b ./overlay/x_plus_ml.pdi -o ./overlay/x_plus_ml.dtbo
 
 # runtime libraries (FlexML / VOE / VART):
-export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi
+export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi:/usr/lib/python3.12/site-packages/vart_ml/lib/
 ```
 
 See the Vitis AI Gen2 *Quick Start Guide* and the
@@ -148,9 +148,6 @@ ml_vart --app-config vart_config.json --dry-run --runs 100
 `vart_config.json` points at the compiled `.rai` and feeds `input.bin`.
 
 > **Note:** `--dry-run` does not use `input.bin`. To run inference with the generated input, remove `--dry-run` from the command.
-
-For more details on running the models with the `ml_vart` app, see
-[`versal_2ve/examples/cpp_examples/ml_vart`](../../../examples/cpp_examples/ml_vart#inspecting-model-metadata).
 
 > **Note:** `input.bin` is **device-native** (bfloat16, HW layout `HCWNC4`,
 > 1,048,576 bytes) so `ml_vart` performs **no** host-side fp32→bf16 conversion.
