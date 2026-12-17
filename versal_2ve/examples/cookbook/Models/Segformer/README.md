@@ -187,13 +187,16 @@ cityscapes/
 └── README
 ```
 
+In the commands below, replace `<cityscapes>` with the path to the
+`cityscapes/` directory you extracted above.
+
 ### Run the evaluation
 
 CPU reference (ONNXRuntime `CPUExecutionProvider`):
 
 ```bash
 python3 eval_segformer_cityscapes_citywise.py \
-    --data_root ../../../datasets/cityscapes \
+    --data_root <cityscapes> \
     --onnx_model segformer_b0_cityscapes_256x512.onnx \
     --target cpu
 ```
@@ -202,7 +205,7 @@ NPU (VitisAI Execution Provider):
 
 ```bash
 python3 eval_segformer_cityscapes_citywise.py \
-    --data_root <path to cityscapes> \
+    --data_root <cityscapes> \
     --onnx_model segformer_b0_cityscapes_256x512.onnx \
     --target npu \
     --vitis_config vitisai_config.json \
