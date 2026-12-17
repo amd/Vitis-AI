@@ -18,7 +18,7 @@ Step 1 : Source sysroot path if not done already
 Step 2 : Build NPU Stack
 ```
 	make vart_ml && make vart_ml_install_tar
-	# This step will update the petalinux sdk sysroot with the compiled libraries and headers. This step will also compress all installable components into a tar file, which needs to be copied to the target as explained in the next step
+	# This step will update the SDK sysroot with the compiled libraries and headers. This step will also compress all installable components into a tar file, which needs to be copied to the target as explained in the next step
 
 ```
 Step 3 : Copy the compiled components to target board using below commands. Ensure target board is connected to ethernet and acquired an IP address.

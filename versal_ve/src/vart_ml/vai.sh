@@ -15,6 +15,28 @@
 #
 # ===========================================================
 
+load_pl()
+{
+  # Load NPU overlay for segmented EDF designs (PDI + DTBO present on SD card)
+  local _npu_pdi
+  local _npu_dtbo
+  _npu_pdi=$(ls /run/media/mmcblk*/x_plus_ml.pdi 2>/dev/null | head -n 1)
+  if [ -n "$_npu_pdi" ]; then
+      _npu_dtbo=$(ls /run/media/mmcblk*/x_plus_ml.dtbo 2>/dev/null | head -n 1)
+      if [ -z "$_npu_dtbo" ]; then
+          echo "ERROR: NPU overlay PDI found but DTBO missing on SD card."
+          exit 1
+      fi
+      if ( cd /tmp ; sudo fpgautil -b "$_npu_pdi" -o "$_npu_dtbo" -f Full -n full ) ; then
+          echo "NPU overlay loaded."
+      else
+          echo "WARNING: NPU overlay load failed. Maybe it was already loaded."
+      fi
+  fi
+}
+
+load_pl
+
 export VAISW_INSTALL_DIR=/etc/vai
 VART_X_LIB=$( ls -d /usr/lib/python3*/site-packages/vart_x/lib 2>/dev/null | head -n 1 )
 export LD_LIBRARY_PATH=${VART_X_LIB:+${VART_X_LIB}:}${LD_LIBRARY_PATH}
@@ -52,4 +74,4 @@ EOF
 
 fi
 
-echo "Using Vitis-AI 6.3. Build date YYYY_MM_DD-HH:MM TZ @ HASH"
+echo "Using Vitis-AI 6.4. Build date YYYY_MM_DD-HH:MM TZ @ HASH"

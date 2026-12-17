@@ -45,6 +45,7 @@ extern "C"
 		uint64_t phy_addr;
 		uint64_t offset;
 		uint64_t nbuff_conf_val;
+		uint64_t allocation_size; // Bytes from ddr_vaddr, or zero for a raw memory address.
 	};
 
 	/**
@@ -200,7 +201,7 @@ extern "C"
 	 *
 	 * @param extmem_idx External memory index.
 	 * @param offset Offset in the memory.
-	 * @return struct addr Return the virtual address structure.
+	 * @return struct addr Return the virtual address structure, or a zeroed structure for an invalid index.
 	 */
 	struct addr npu_get_addr_from_idx_and_offset(uint8_t extmem_idx, uint64_t offset);
 
@@ -274,6 +275,15 @@ extern "C"
 	 * @return Pointer to the sub-buffer virtual address, or NULL on failure.
 	 */
 	void* npu_malloc_sub(void* parent_vaddr, size_t offset, size_t size);
+
+	/**
+	 * @brief Import a DMA-BUF into the active XRT backend.
+	 * @param dma_fd Borrowed DMA-BUF file descriptor; it is not closed by this API.
+	 * @param size Minimum backing-buffer capacity, including padding.
+	 * @return Opaque BO handle, released with npu_free, or NULL on failure.
+	 * Returns NULL when the active backend is not XRT.
+	 */
+	void* npu_import_dma_buf(int dma_fd, size_t size);
 
 	/**
 	 * @brief Free a previously mapped buffer.

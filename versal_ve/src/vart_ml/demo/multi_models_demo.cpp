@@ -67,8 +67,7 @@ int main(int argc, char* argv[])
 	for (const auto& path : options.snapshots)
 		runners.push_back(vart::RunnerFactory::create_runner(vart::RunnerType::VAIML, path, runner_options));
 
-	float accuracy[runners.size()][2];
-	memset(accuracy, 0, sizeof(accuracy));
+	std::vector<std::pair<float, float>> accuracy(runners.size(), std::make_pair(0, 0));
 
 	auto min_batch_size = get_min_or_max_batch_size(false, runners);
 	err                 = read_images_options(options, min_batch_size);
@@ -84,6 +83,9 @@ int main(int argc, char* argv[])
 	if (!check_accuracy)
 		nbComparedImages.assign(runners.size(), 0);
 
+	/* CPU buffers outlive all tensor views, including on early returns. */
+	cpu_buffer_pool cpu_buffers;
+
 	/* Prepare run tensors [nb runners][batch size][nb inputs/outputs] */
 	std::vector<std::vector<std::vector<vart::NpuTensor>>> runInputTensors(runners.size());
 	std::vector<std::vector<std::vector<vart::NpuTensor>>> runOutputTensors(runners.size());
@@ -91,9 +93,11 @@ int main(int argc, char* argv[])
 	/* Configure runners */
 	for (size_t m = 0; m < runners.size(); m++)
 	{
-		runInputTensors[m] = allocate_tensor_buffers(runners[m], vart::TensorDirection::INPUT, batchSize);
+		runInputTensors[m] =
+		    allocate_tensor_buffers(runners[m], vart::TensorDirection::INPUT, batchSize, cpu_buffers);
 
-		runOutputTensors[m] = allocate_tensor_buffers(runners[m], vart::TensorDirection::OUTPUT, batchSize);
+		runOutputTensors[m] =
+		    allocate_tensor_buffers(runners[m], vart::TensorDirection::OUTPUT, batchSize, cpu_buffers);
 	}
 
 	if (use_dummy_image)
@@ -106,7 +110,14 @@ int main(int argc, char* argv[])
 	for (size_t n = 0; n < nbImages; n += batchSize)
 	{
 		if (n + batchSize > nbImages)
+		{
 			batchSize = nbImages - n;
+			for (size_t m = 0; m < runners.size(); m++)
+			{
+				runInputTensors[m].resize(batchSize);
+				runOutputTensors[m].resize(batchSize);
+			}
+		}
 
 		for (size_t m = 0; m < runners.size(); m++)
 		{
@@ -165,9 +176,6 @@ int main(int argc, char* argv[])
 		          << (nbImages * runners.size()) / elapsed_s.count() << " imgs/s (" << nbImages << " images)"
 		          << std::endl;
 	}
-
-	free_tensor_buffers(runInputTensors);
-	free_tensor_buffers(runOutputTensors);
 
 	return static_cast<int>(status);
 }

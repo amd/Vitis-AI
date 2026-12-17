@@ -6,5 +6,5 @@ includedir=@includedir@
 Name: VartML embedded software stack
 Description: VartML embedded software stack
 Version: @version@
-Libs: -L${libdir} -lutils -lio -lnpu_runner -lvart_ml_runner
+Libs: -L${libdir} -lvart_ml_runner
 Cflags: -I${includedir}

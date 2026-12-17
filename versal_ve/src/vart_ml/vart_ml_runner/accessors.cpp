@@ -72,7 +72,7 @@ size_t VartMLRunner::get_batch_size(void) const { return batchSize_; }
 size_t VartMLRunner::get_batch_size(TensorDirection direction) const
 {
 	(void)direction;
-	return get_batch_size();
+	return batchSize_;
 }
 
 size_t VartMLRunner::get_thread_pool_size(void) const { return thread_pool_->threads.size(); }

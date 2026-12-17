@@ -58,7 +58,7 @@ static int parse_single_input(npu_tensor_t*                                 in,
 	in->coeff  = (float)ddrInterface["coef"];
 	in->format = stringToFormat(ddrInterface["shape"].get<std::string>().c_str());
 
-	if (arch == FpgaArchitecture::AIEML_V1C)
+	if (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
 	{
 		if (ddrInterface.contains("wrapper"))
 			in->ddr_format = stringToFormat(ddrInterface["wrapper"]["ddr_format"].get<std::string>().c_str());
@@ -80,6 +80,9 @@ static int parse_single_input(npu_tensor_t*                                 in,
 				in->ddr_format = NHWC;
 		}
 	}
+	else if (ddrInterface.contains("packed") && ddrInterface["packed"].get<bool>())
+		// Raw NHWC bytes, unpacked by the NPU
+		in->ddr_format = NHWC;
 	else
 		in->ddr_format = NHW16C4WC;
 
@@ -94,7 +97,7 @@ static int parse_single_input(npu_tensor_t*                                 in,
 	in->batchSize           = ddrInterface["nbImages"];
 	in->batch_size_per_core = batchsizePerCore;
 
-	if (arch == FpgaArchitecture::AIEML_V1C)
+	if (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
 	{
 		// There is only one system in V1C arch.
 		in->ddr_addrs.emplace_back(std::vector<std::vector<addr>>(1, std::vector<addr>(in->batchSize)));
@@ -254,7 +257,7 @@ static int parse_inputs(npu_snapshot_t* snap, std::string snap_path)
 	int  err;
 
 	size_t batchsizePerCore = 1;
-	if (arch == FpgaArchitecture::AIEML_V1C)
+	if (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
 	{
 		snap->active_cores.push_back({ 0, 0 });
 		snap->nbSupra                    = (uint32_t)table["nbsupra"];
@@ -349,7 +352,7 @@ static int parse_single_output(npu_tensor_t*                                 out
 	out->coeff  = ddrInterface["coef"];
 	out->format = stringToFormat(ddrInterface["shape"].get<std::string>().c_str());
 
-	if (arch == FpgaArchitecture::AIEML_V1C)
+	if (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
 	{
 		if (ddrInterface.contains("wrapper"))
 			out->ddr_format =
@@ -385,7 +388,7 @@ static int parse_single_output(npu_tensor_t*                                 out
 	out->ddrimgsize = parse_uint(ddrInterface["ddrImgSizeInBytes"].get<std::string>(), 16);
 	out->batchSize  = ddrInterface["nbImages"];
 
-	if (arch == FpgaArchitecture::AIEML_V1C)
+	if (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
 	{
 		size_t nbImages = ddrInterface["nbImages"];
 
@@ -533,8 +536,30 @@ static int parse_infos(npu_snapshot_t* snap, std::string snap_path)
 	{
 		const json::array_t ddr = table["ddr"].get<json::array_t>();
 
+		// Entries may list temporary, constant and configuration areas separately.
+		// Preserve the order within each area type.
 		for (size_t i = 0; i < ddr.size(); i++)
 		{
+			// Each area is represented by an address/size pair in the same entry.
+			for (const char* area : { "data", "config", "constant" })
+			{
+				std::string addr_key = std::string(area) + "_addr";
+				std::string size_key = std::string(area) + "_size";
+				bool        has_addr = ddr[i].contains(addr_key);
+				bool        has_size = ddr[i].contains(size_key);
+				if (has_addr != has_size)
+					return vart_ml_log_err_msg(vart_ml_error::CONFIG_SNAPSHOT_MALFORMED,
+					                           "DDR metadata entry %zu must contain both %s and %s.\n",
+					                           i,
+					                           addr_key.c_str(),
+					                           size_key.c_str());
+				if (has_addr && (!ddr[i][addr_key].is_string() || !ddr[i][size_key].is_string()))
+					return vart_ml_log_err_msg(vart_ml_error::CONFIG_SNAPSHOT_MALFORMED,
+					                           "DDR metadata entry %zu has invalid %s address or size.\n",
+					                           i,
+					                           area);
+			}
+
 			if (ddr[i].contains("data_addr"))
 				snap->tmp_area_addr_in_snap.push_back(parse_uint(ddr[i]["data_addr"].get<std::string>()));
 
@@ -575,11 +600,40 @@ static int allocate_config_and_temp_areas(npu_snapshot_t* snap)
 		                           snap->config_size.size(),
 		                           npu_get_nbddrs());
 
+	// Address/size pairs were validated while parsing; only the area counts remain to check.
+	if (snap->tmp_area_size.size() > snap->config_size.size())
+		return vart_ml_log_err_msg(vart_ml_error::CONFIG_SNAPSHOT_MALFORMED,
+		                           "Data area count (%zu) exceeds DDR count (%zu).\n",
+		                           snap->tmp_area_size.size(),
+		                           snap->config_size.size());
+
+	if (snap->constant_size.size() > snap->config_size.size())
+		return vart_ml_log_err_msg(vart_ml_error::CONFIG_SNAPSHOT_MALFORMED,
+		                           "Constant area count (%zu) exceeds DDR count (%zu).\n",
+		                           snap->constant_size.size(),
+		                           snap->config_size.size());
+
 	// Constants are placed before the config, need to allocate space for them
 	if (!snap->constant_size.empty())
 		for (size_t ddr_index = 0; ddr_index < snap->constant_size.size(); ddr_index++)
 		{
-			snap->config_size[ddr_index] += snap->constant_size[ddr_index];
+			if (snap->constant_size[ddr_index])
+			{
+				uint64_t config_addr   = snap->config_addr_in_snap[ddr_index];
+				uint64_t constant_addr = snap->constant_addr_in_snap[ddr_index];
+				uint64_t config_size   = snap->config_size[ddr_index];
+				uint64_t constant_size = snap->constant_size[ddr_index];
+				if (config_size > std::numeric_limits<uint64_t>::max() - config_addr
+				    || constant_size > std::numeric_limits<uint64_t>::max() - constant_addr)
+					return vart_ml_log_err_msg(vart_ml_error::CONFIG_SNAPSHOT_MALFORMED,
+					                           "DDR configuration address range overflows.\n");
+				uint64_t base = std::min(config_addr, constant_addr);
+				uint64_t end  = std::max(config_addr + config_size, constant_addr + constant_size);
+				if (end - base > std::numeric_limits<size_t>::max())
+					return vart_ml_log_err_msg(vart_ml_error::CONFIG_SNAPSHOT_MALFORMED,
+					                           "DDR configuration image is too large.\n");
+				snap->config_size[ddr_index] = end - base;
+			}
 
 			/*
 			 * If there are constants in the snapshot, set the config address to the constant address as the
@@ -588,12 +642,15 @@ static int allocate_config_and_temp_areas(npu_snapshot_t* snap)
 			 * anymore.
 			 */
 			if (snap->constant_size[ddr_index])
-				snap->config_addr_in_snap[ddr_index] = snap->constant_addr_in_snap[ddr_index];
+				snap->config_addr_in_snap[ddr_index] =
+				    std::min(snap->config_addr_in_snap[ddr_index], snap->constant_addr_in_snap[ddr_index]);
 		}
 
-	// Append zeros to tmp info vectors if necessary
+	// Optional area lists may omit trailing DDRs with no allocation.
 	snap->tmp_area_addr_in_snap.resize(npu_get_nbddrs(), 0);
 	snap->tmp_area_size.resize(npu_get_nbddrs(), 0);
+	snap->constant_addr_in_snap.resize(npu_get_nbddrs(), 0);
+	snap->constant_size.resize(npu_get_nbddrs(), 0);
 
 	// These vectors will contain the allocated addresses that will actually be used
 	snap->config_addr.resize(npu_get_nbddrs());
@@ -616,7 +673,7 @@ static int allocate_config_and_temp_areas(npu_snapshot_t* snap)
 			if (err)
 				return err;
 
-			if (arch == AIEML_V1C)
+			if (arch == AIEML_V1C || arch == AIEML_V2A)
 			{
 				snap->config_addr[i]   = npu_get_addr_from_phy_addr(snap->config_addr_in_snap[i]);
 				snap->tmp_area_addr[i] = npu_get_addr_from_phy_addr(snap->tmp_area_addr_in_snap[i]);
@@ -701,7 +758,7 @@ static int allocate_config_and_temp_areas(npu_snapshot_t* snap)
 
 static int parse_pl(npu_snapshot_t* snap, std::string snap_path)
 {
-	if (arch != AIEML_V1C || check_user_config("plstream.disable"))
+	if ((arch != AIEML_V1C && arch != AIEML_V2A) || check_user_config("plstream.disable"))
 		return vart_ml_error::SUCCESS;
 
 	std::string pl_path     = snap_path + "/pl.json";
@@ -745,14 +802,15 @@ static int parse_pl(npu_snapshot_t* snap, std::string snap_path)
 
 		for (auto& offset : outputs[x.key()]["offset"])
 		{
-			struct addr ddr_addr;
+			auto&      pl            = snap->pl[x.key()];
+			const auto parsed_offset = parse_uint(offset.get<std::string>(), 16);
+			pl.pl_cfg_offset.push_back(parsed_offset);
+			pl.pl_ddr_addrs.emplace_back();
 
-			int err = npu_allocate_memory(snap->pl[x.key()].pl_buff_nbytes, 0, &ddr_addr);
+			// Store the allocation directly in the snapshot before further fallible work.
+			int err = npu_allocate_memory(pl.pl_buff_nbytes, 0, &pl.pl_ddr_addrs.back());
 			if (err)
 				return err;
-
-			snap->pl[x.key()].pl_cfg_offset.push_back(parse_uint(offset.get<std::string>(), 16));
-			snap->pl[x.key()].pl_ddr_addrs.push_back(ddr_addr);
 		}
 
 		snap->pl_info[snap->pl[x.key()].pl_cfg_base_addr] &= BATCHSIZE_MASK;
@@ -780,25 +838,65 @@ static void dump_srvbus_config(const npu_snapshot_t* snap)
 	vart_ml_log(LOG_INFO, "----------------------------\n");
 }
 
+// Also handles snapshots whose parsing stopped before all resources were created.
+static void release_snapshot(npu_snapshot_t* snap, bool ip_connected)
+{
+	if (snap == nullptr)
+		return;
+
+	if (snap->is_nbuff_en)
+	{
+		for (const auto& address : snap->config_addr)
+			if (address.ddr_vaddr != nullptr)
+				npu_free(address.ddr_vaddr);
+
+		for (size_t i = 0; i < snap->tmp_area_addr.size(); i++)
+		{
+			// Zero-sized temporary areas are address views, not allocations.
+			if (snap->tmp_area_size[i] != 0 && snap->tmp_area_addr[i].ddr_vaddr != nullptr)
+				npu_free(snap->tmp_area_addr[i].ddr_vaddr);
+		}
+	}
+	else if (npu_is_xrt_en())
+	{
+		// Config and temporary addresses are views into these allocations.
+		for (const auto& address : snap->context_addr)
+			if (address.ddr_vaddr != nullptr)
+				npu_free(address.ddr_vaddr);
+	}
+
+	for (const auto& [name, pl] : snap->pl)
+		for (const auto& address : pl.pl_ddr_addrs)
+			if (address.ddr_vaddr != nullptr)
+				npu_free(address.ddr_vaddr);
+
+	if (ip_connected)
+		npu_disconnect_ip(snap->ip_idx);
+
+	delete snap;
+}
+
 int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 {
-	npu_snapshot_t* snap_tmp = new npu_snapshot_t();
-	int             err;
-	const char*     info;
+	bool ip_connected = false;
+	auto cleanup = [&ip_connected](npu_snapshot_t* snapshot) { release_snapshot(snapshot, ip_connected); };
+	// Keep ownership on every error return and exception until parsing succeeds.
+	std::unique_ptr<npu_snapshot_t, decltype(cleanup)> snapshot(new npu_snapshot_t(), cleanup);
+	npu_snapshot_t*                                    snap_tmp = snapshot.get();
+	int                                                err;
+	const char*                                        info;
 
 	if (snap_path.empty() || snap_path[0] == '\0')
 	{
 		err = get_user_config("snapshot.directory", &info);
 		if (err)
 		{
-			delete snap_tmp;
 			return err;
 		}
 		snap_tmp->path = info;
 
-		if (snap_path.empty())
+		if (snap_tmp->path.empty())
 		{
-			delete snap_tmp;
 			return vart_ml_log_err(vart_ml_error::CONFIG_MISSING_SNAPSHOT_DIR);
 		}
 	}
@@ -813,7 +911,6 @@ int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 	err = npu_create_ip_context();
 	if (err)
 	{
-		delete snap_tmp;
 		return err;
 	}
 
@@ -824,7 +921,6 @@ int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 	err = parse_infos(snap_tmp, snap_tmp->path);
 	if (err)
 	{
-		delete snap_tmp;
 		return err;
 	}
 
@@ -850,6 +946,7 @@ int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 	err = npu_connect_ip(snap_tmp->ip_idx);
 	if (err)
 		return err;
+	ip_connected = true;
 
 	err = npu_get_architecture(&arch);
 	if (err)
@@ -874,21 +971,18 @@ int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 	err = parse_inputs(snap_tmp, snap_tmp->path);
 	if (err)
 	{
-		delete snap_tmp;
 		return err;
 	}
 
 	err = parse_outputs(snap_tmp, snap_tmp->path);
 	if (err)
 	{
-		delete snap_tmp;
 		return err;
 	}
 
 	err = parse_pl(snap_tmp, snap_tmp->path);
 	if (err)
 	{
-		delete snap_tmp;
 		return err;
 	}
 
@@ -897,7 +991,6 @@ int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 		err = npu_check_cores(snap_tmp);
 		if (err)
 		{
-			delete snap_tmp;
 			return err;
 		}
 	}
@@ -911,7 +1004,6 @@ int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 	err = npu_run_snapshot(snap_tmp);
 	if (err)
 	{
-		delete snap_tmp;
 		return err;
 	}
 
@@ -920,7 +1012,6 @@ int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 
 	if (!npu_check_asserts(snap_tmp->ip_idx))
 	{
-		delete snap_tmp;
 		return vart_ml_log_err(vart_ml_error::DEVICE_SYSTEM_CHECK_FAILURE);
 	}
 
@@ -929,7 +1020,6 @@ int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 		err = npu_check_cores(snap_tmp);
 		if (err)
 		{
-			delete snap_tmp;
 			return err;
 		}
 	}
@@ -937,41 +1027,21 @@ int npu_parse_snapshot(const std::string& snap_path, npu_snapshot_t** snap)
 	err = npu_is_interrupt_en(&snap_tmp->interrupt_en);
 	if (err)
 	{
-		delete snap_tmp;
 		return err;
 	}
 
 	err = npu_set_clock_state(snap_tmp->ip_idx);
 	if (err)
 	{
-		delete snap_tmp;
 		return err;
 	}
 
-	*snap = snap_tmp;
+	*snap = snapshot.release();
 	return vart_ml_error::SUCCESS;
 }
 
 void npu_free_snapshot(npu_snapshot_t* snap)
 {
-	for (size_t i = 0; i < npu_get_nbddrs(); i++)
-	{
-		if (snap->is_nbuff_en)
-		{
-			npu_free(snap->config_addr[i].ddr_vaddr);
-
-			if (i < snap->tmp_area_addr.size())
-				npu_free(snap->tmp_area_addr[i].ddr_vaddr);
-		}
-		else if (npu_is_xrt_en())
-			npu_free(snap->context_addr[i].ddr_vaddr);
-	}
-
-	for (auto& pl : snap->pl)
-		for (size_t b = 0; b < pl.second.pl_ddr_addrs.size(); b++)
-			npu_free(pl.second.pl_ddr_addrs[b].ddr_vaddr);
-
-	npu_disconnect_ip(snap->ip_idx);
-
-	delete snap;
+	// Successfully parsed snapshots own an IP connection.
+	release_snapshot(snap, true);
 }

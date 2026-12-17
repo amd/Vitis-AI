@@ -1,3 +1,7 @@
+# ===========================================================
+# Copyright(C) 2025-2026 Advanced Micro Devices Inc.  All Rights Reserved.
+# ===========================================================
+
 .DEFAULT_GOAL:=all
 
 # Library versioning — matches vvas-core project version (1.0)

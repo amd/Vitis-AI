@@ -30,8 +30,8 @@
 #include "x_plus_ml_app.hpp"
 #include <optional>
 
-#include <vart/vart_memory_impl_vvas.hpp>
-#include <vart/vart_videoframe_impl_xrt.hpp>
+#include <vart/vart_memory_bo.hpp>
+#include <vart/vart_videoframe_bo.hpp>
 
 
 static std::unordered_map<TensorType, std::string> tensor_type_to_string_map = { { TensorType::CPU, "CPU" },
@@ -146,7 +146,7 @@ bool create_inference_context(AppContext *ctx) {
 
   /* Set model's information based on the tensors */
   /* Assumption we always has one input tensor and of size H*W*C */
-  model_info->batch_size = ctx->runner->get_batch_size();
+  model_info->batch_size = ctx->runner->get_batch_size(vart::TensorDirection::INPUT);
   /* fix for https://jira.xilinx.com/browse/AIESW-12056 */
   model_info->model_height = in_shape[1];
   model_info->model_width = in_shape[2];
@@ -276,14 +276,17 @@ void dump_tensors_to_files(
  * @param frame Shared pointer to the vart::VideoFrame object.
  * @return Pointer to the underlying xrt::bo object, or nullptr if not found.
  */
-void* get_bo_from_videoframe(const shared_ptr<vart::VideoFrame>& frame) {
-  auto frame_impl = frame->get_pimpl_handle();
-  auto frame_vxrt = std::dynamic_pointer_cast<VideoFrameImplXRT>(frame_impl);
-  if (!frame_vxrt) {
+xrt::bo* get_bo_from_videoframe(const std::shared_ptr<vart::VideoFrame>& frame) {
+  auto provider = std::dynamic_pointer_cast<vart::VideoFrameBoProvider>(
+      frame->get_pimpl_handle());
+  if (!provider) {
     return nullptr;
   }
-  void* bo = frame_vxrt->get_videoframe_bo();
-  return bo;
+  try {
+    return provider->get_bo();
+  } catch (const std::exception&) {
+    return nullptr;
+  }
 }
 
 /**
@@ -291,14 +294,17 @@ void* get_bo_from_videoframe(const shared_ptr<vart::VideoFrame>& frame) {
  * @param mem Shared pointer to the vart::Memory object.
  * @return Pointer to the underlying xrt::bo object, or nullptr if not found.
  */
-void* get_bo_from_memory(const shared_ptr<vart::Memory>& mem) {
-  auto mem_impl = mem->get_pimpl_handle();
-  auto mem_vvas = std::dynamic_pointer_cast<MemoryImplVvas>(mem_impl);
-  if (!mem_vvas) {
+xrt::bo* get_bo_from_memory(const std::shared_ptr<vart::Memory>& mem) {
+  auto provider = std::dynamic_pointer_cast<vart::MemoryBoProvider>(
+      mem->get_pimpl_handle());
+  if (!provider) {
     return nullptr;
   }
-  void* bo = mem_vvas->get_memory_bo();
-  return bo;
+  try {
+    return provider->get_bo();
+  } catch (const std::exception&) {
+    return nullptr;
+  }
 }
 
 
@@ -365,14 +371,30 @@ bool infer_process_frames(
   }
 
 
-  std::vector<std::vector<vart::NpuTensor>> batch_out_nputensors; //[batch][tensors]
-  batch_out_nputensors.reserve(current_batch_size);
   for (unsigned int b = 0; b < current_batch_size; ++b) {
-    auto tensors = npu_out_tensors_memory[b];
-    if (tensors.empty()) {
+    if (npu_out_tensors_memory[b].empty()) {
       APP_LOG_MESSAGE(APP_LOG_LEVEL_ERROR, log_level,"Failed to acquire output tensors for batch %u", b);
       return false;
     }
+  }
+
+  if (ctx->dump_all_inputs)
+    dump_tensors_to_files(ctx, npu_out_tensors_memory, "before_infer_execute");
+
+  std::vector<std::vector<vart::NpuTensor>> batch_out_nputensors; //[batch][tensors]
+  batch_out_nputensors.reserve(current_batch_size);
+  /* How many output BOs this call has mapped for the CPU subgraph. */
+  unsigned int cpu_out_mapped = 0;
+  auto unmap_cpu_outputs = [&]() {
+    const unsigned int mapped = cpu_out_mapped;
+    cpu_out_mapped = 0;
+    const uint32_t nout = model_info->num_out_tensors;
+    for (unsigned int k = 0; k < mapped; ++k)
+      npu_out_tensors_memory[k / nout][k % nout]->unmap();
+  };
+
+  for (unsigned int b = 0; b < current_batch_size; ++b) {
+    auto tensors = npu_out_tensors_memory[b];
 
     std::vector<vart::NpuTensor> output_tensors;
     for (uint32_t t = 0; t < model_info->num_out_tensors; t++) {
@@ -386,9 +408,20 @@ bool infer_process_frames(
         }
         outputbuf_ptr = bo;
       } else {
-        const unsigned char *mapped_memory = npu_out_tensors_memory[b][t]->map(vart::DataMapFlags::WRITE);
-        outputbuf_ptr = const_cast<void *>(reinterpret_cast<const void *>(mapped_memory));
-        mem_type = vart::MemoryType::USER_POINTER_NON_CMA;
+        /* Host pointer for the CPU subgraph. Kept mapped only until execute()
+         * returns; post-process maps this same buffer to read the result. */
+        try {
+          const unsigned char *mapped_memory =
+              npu_out_tensors_memory[b][t]->map(vart::DataMapFlags::WRITE);
+          outputbuf_ptr = const_cast<void *>(reinterpret_cast<const void *>(mapped_memory));
+          mem_type = vart::MemoryType::USER_POINTER_NON_CMA;
+          cpu_out_mapped++;
+        } catch (const exception &e) {
+          APP_LOG_MESSAGE(APP_LOG_LEVEL_ERROR, log_level,
+                      "Failed to map output tensor [%u][%u]: %s", b, t, e.what());
+          unmap_cpu_outputs();
+          return false;
+        }
       }
       vart::NpuTensor out_tensor(model_info->out_tensors[t].meta, outputbuf_ptr, mem_type);
       output_tensors.push_back(std::move(out_tensor));
@@ -396,11 +429,17 @@ bool infer_process_frames(
     batch_out_nputensors.push_back(std::move(output_tensors));
   }
 
-  if (ctx->dump_all_inputs)
-    dump_tensors_to_files(ctx, npu_out_tensors_memory, "before_infer_execute");
-
   /* Execute NPU Runner */
-  auto ret = ctx->runner->execute(batch_in_nputensors, batch_out_nputensors);
+  vart::StatusCode ret = vart::StatusCode::SUCCESS;
+  try {
+    ret = ctx->runner->execute(batch_in_nputensors, batch_out_nputensors);
+  } catch (...) {
+    unmap_cpu_outputs();
+    throw;
+  }
+  /* Drop the write mapping before post-process maps this buffer. unmap()
+   * syncs the CPU-subgraph result into the BO; the later READ map reads it back. */
+  unmap_cpu_outputs();
   if (vart::StatusCode::SUCCESS != ret) {
     APP_LOG_MESSAGE(APP_LOG_LEVEL_ERROR, log_level,"Inference execution failed");
     return false;

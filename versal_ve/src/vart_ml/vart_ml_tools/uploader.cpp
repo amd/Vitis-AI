@@ -16,65 +16,105 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <fstream>
-#include <iostream>
-#include <vector>
+#include <memory>
 
-#include <cstdlib>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
-
+#include "uploader.h"
 #include "io/io.h"
 #include "utils/log.h"
 #include "utils/shell.h"
 
-static int get_file_size(const char* pathname, off_t* filesz)
+namespace
 {
-	struct stat fileinfo;
+struct alignas(64) DdrFileBuffer
+{
+	static constexpr uint32_t capacity = 4 * 1024 * 1024;
+	uint8_t                   bytes[capacity];
 
-	if (stat(pathname, &fileinfo))
+	static uint32_t chunk_size(uint64_t remaining)
 	{
-		perror("Error stat-ing input file");
-		return vart_ml_log_err_msg(vart_ml_error::FILE_ACCESS_REFERENCE_FAILURE, "Error stat-ing input file");
+		// Leave a full line with a short final tail for backends that handle
+		// sub-line transfers differently from larger transfers.
+		if (remaining > capacity && remaining - capacity < 64)
+			return capacity - 64;
+		return std::min<uint64_t>(remaining, capacity);
 	}
-
-	*filesz = fileinfo.st_size;
-
-	return vart_ml_error::SUCCESS;
-}
+};
+} // namespace
 
 int ddr_upload(int argc, const char** argv)
 {
 	if (argc != 3)
 		return vart_ml_log_err_msg(
-		    vart_ml_error::TOOLS_BAD_USAGE, "Usage: vart_ml_tools %s <bin img file> <addr>.\n", argv[0]);
+		    vart_ml_error::TOOLS_BAD_USAGE, "Usage: vart_ml_tools %s <binary file> <address>.\n", argv[0]);
 
-	int err = npu_connect_peripherals();
+	std::ifstream file(argv[1], std::ios::binary | std::ios::ate);
+	if (!file)
+		return vart_ml_log_err_msg(
+		    vart_ml_error::FILE_ACCESS_OPEN_FAILURE, "Could not open DDR input file '%s'.\n", argv[1]);
+	const std::streamoff file_size = file.tellg();
+	if (file_size < 0 || !file.seekg(0))
+		return vart_ml_log_err_msg(vart_ml_error::FILE_ACCESS_READ_FAILURE,
+		                           "Could not determine size of DDR input file '%s'.\n",
+		                           argv[1]);
+
+	const uint64_t size = static_cast<uint64_t>(file_size);
+	int            err  = npu_connect_peripherals();
 	if (err)
 		return err;
 
 	err = npu_connect_ip(0);
 	if (err)
 		return err;
+	if (size == 0)
+		return vart_ml_error::SUCCESS;
 
-	if (npu_is_xrt_en())
-		for (size_t i = 0; i < npu_get_nbddrs(); i++)
-			npu_malloc(npu_get_extmemlen(i), i);
+	const uint64_t physical_address = parse_uint(argv[2]);
+	uint8_t        index;
+	if (npu_get_ddr_idx_from_phy_addr(physical_address, &index) != vart_ml_error::SUCCESS)
+		return vart_ml_log_err_msg(vart_ml_error::DEVICE_DDR_RW_FAILURE,
+		                           "DDR address 0x%llx is outside external memory.\n",
+		                           static_cast<unsigned long long>(physical_address));
 
-	off_t size = 0;
+	const uint64_t length = npu_get_extmemlen(index);
+	const uint64_t offset = physical_address - npu_get_extmemBaseAddr(index);
+	if (offset >= length || size > length - offset || size - 1 > UINT64_MAX - physical_address)
+		return vart_ml_log_err_msg(vart_ml_error::DEVICE_DDR_RW_FAILURE,
+		                           "DDR transfer of %llu bytes at 0x%llx exceeds the memory region.\n",
+		                           static_cast<unsigned long long>(size),
+		                           static_cast<unsigned long long>(physical_address));
 
-	err = get_file_size(argv[1], &size);
-	if (err)
-		return err;
+	if (npu_is_xrt_en() && !npu_malloc(length, index))
+		return vart_ml_log_err(vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE);
 
-	uint32_t             filesz = (uint32_t)size;
-	std::vector<uint8_t> buf(filesz);
+	const struct addr address = npu_get_addr_from_phy_addr(physical_address);
+	if (npu_is_embedded() && !address.ddr_vaddr)
+		return vart_ml_log_err_msg(vart_ml_error::DEVICE_DDR_RW_FAILURE,
+		                           "Could not map DDR address 0x%llx.\n",
+		                           static_cast<unsigned long long>(physical_address));
 
-	std::ifstream file(argv[1], std::ios::binary);
-	if (!file.read((char*)buf.data(), filesz))
-		return vart_ml_log_err(vart_ml_error::FILE_ACCESS_READ_FAILURE);
+	auto buffer = std::make_unique<DdrFileBuffer>();
+	for (uint64_t offset = 0; offset < size;)
+	{
+		const uint32_t count = DdrFileBuffer::chunk_size(size - offset);
+		if (!file.read(reinterpret_cast<char*>(buffer->bytes), count))
+			return vart_ml_log_err_msg(vart_ml_error::FILE_ACCESS_READ_FAILURE,
+			                           "Could not read DDR input file '%s' at byte %llu.\n",
+			                           argv[1],
+			                           static_cast<unsigned long long>(offset));
 
-	file.close();
-	return npu_write_ddr(npu_get_addr_from_phy_addr(parse_uint(argv[2])), buf.data(), filesz);
+		// Some backends round up the last write to a full line.
+		const uint32_t padded_count = (count + 63u) / 64 * 64;
+		std::fill(buffer->bytes + count, buffer->bytes + padded_count, 0);
+
+		struct addr chunk = address;
+		chunk.phy_addr += offset;
+		chunk.offset += offset;
+		err = npu_write_ddr(chunk, buffer->bytes, count);
+		if (err)
+			return err;
+		offset += count;
+	}
+	return vart_ml_error::SUCCESS;
 }

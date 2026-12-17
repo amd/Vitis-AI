@@ -17,6 +17,8 @@
  */
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <ctime>
 #include <dirent.h>
 #include <filesystem>
@@ -24,6 +26,9 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+
+#include "third_party/nlohmann/json.hpp"
+using json = nlohmann::json;
 
 #include <cmath>
 #include <unistd.h>
@@ -35,6 +40,15 @@
 #include "vart_ml_runner/vart_runner_factory.hpp"
 
 #define DEFAULT_NB_BATCH 10
+
+std::string gold_file_name(const std::string& tensor_name)
+{
+	std::string name = tensor_name;
+	if (!name.empty() && name[0] == '/')
+		name.erase(0, 1);
+	std::replace(name.begin(), name.end(), '/', '_');
+	return name;
+}
 
 static std::pair<std::string, std::string> parse_gold(const std::string& path, const std::string& dir_prefix)
 {
@@ -82,30 +96,78 @@ static int channelIdx(char channel)
 	return ptr - channels;
 }
 
-static void panScan(const cv::Mat& inputImage, cv::Mat& outputImage, int height, int width, int resize)
+static ResizeGeometry panScanGeometry(int img_h, int img_w, int height, int width, int resize)
 {
-	// Get image size
-	int img_h, img_w;
-	img_h = static_cast<int>(inputImage.rows);
-	img_w = static_cast<int>(inputImage.cols);
+	ResizeGeometry g;
+	int            h = (resize == 0) ? height : resize;
+	int            w = (resize == 0) ? width : resize;
 
-	// Compute new size
-	int h, w, newHeight, newWidth;
-	h         = (resize == 0) ? height : resize;
-	w         = (resize == 0) ? width : resize;
-	newHeight = std::max(img_h * w / img_w, img_h * h / img_h);
-	newWidth  = std::max(img_w * w / img_w, img_w * h / img_h);
+	// Resize shortest, then crop longest
+	g.resized_h = std::max(img_h * w / img_w, img_h * h / img_h);
+	g.resized_w = std::max(img_w * w / img_w, img_w * h / img_h);
+	g.offset_x  = -(g.resized_w - width) / 2;
+	g.offset_y  = -(g.resized_h - height) / 2;
+	return g;
+}
 
+/* Same sizes and padding as ultralytics: load_image() resizes the longest side with a ceil, LetterBox
+ * pads around it. */
+static ResizeGeometry letterboxGeometry(int img_h, int img_w, int height, int width)
+{
+	ResizeGeometry g;
+	double         r = std::min(static_cast<double>(height) / img_h, static_cast<double>(width) / img_w);
+
+	g.resized_h = std::min(static_cast<int>(std::ceil(img_h * r)), height);
+	g.resized_w = std::min(static_cast<int>(std::ceil(img_w * r)), width);
+	g.offset_x  = static_cast<int>(std::round((width - g.resized_w) / 2.0 - 0.1));
+	g.offset_y  = static_cast<int>(std::round((height - g.resized_h) / 2.0 - 0.1));
+	return g;
+}
+
+static bool isResizeType(const struct options& options, const std::string& expected)
+{
+	std::string type = options.resizeType.first;
+	std::transform(type.begin(), type.end(), type.begin(), [](unsigned char c) {
+		return static_cast<char>(std::tolower(c));
+	});
+	return type == expected;
+}
+
+ResizeGeometry resizeGeometry(const struct options& options, int img_h, int img_w, int height, int width)
+{
+	if (isResizeType(options, "letterbox"))
+		return letterboxGeometry(img_h, img_w, height, width);
+
+	int resize = options.resizeType.second.size() >= 3 ? options.resizeType.second[2] : 0;
+	return panScanGeometry(img_h, img_w, height, width, resize);
+}
+
+static void
+panScan(const cv::Mat& inputImage, cv::Mat& outputImage, const ResizeGeometry& g, int height, int width)
+{
 	cv::Mat resizedImage;
 	/* Resize shortest, this line triggers error messages about Xilinx XRT, disregard them */
-	cv::resize(inputImage, resizedImage, cv::Size(newWidth, newHeight));
+	cv::resize(inputImage, resizedImage, cv::Size(g.resized_w, g.resized_h));
 
-	// Crop longest
-	int      x = (resizedImage.cols - width) / 2;
-	int      y = (resizedImage.rows - height) / 2;
-	cv::Rect cropRegion(x, y, width, height);
+	cv::Rect cropRegion(-g.offset_x, -g.offset_y, width, height);
 
 	outputImage = resizedImage(cropRegion).clone();
+}
+
+static void
+letterbox(const cv::Mat& inputImage, cv::Mat& outputImage, const ResizeGeometry& g, int height, int width)
+{
+	cv::Mat resizedImage;
+	cv::resize(inputImage, resizedImage, cv::Size(g.resized_w, g.resized_h), 0, 0, cv::INTER_LINEAR);
+
+	cv::copyMakeBorder(resizedImage,
+	                   outputImage,
+	                   g.offset_y,
+	                   height - g.resized_h - g.offset_y,
+	                   g.offset_x,
+	                   width - g.resized_w - g.offset_x,
+	                   cv::BORDER_CONSTANT,
+	                   cv::Scalar(114, 114, 114));
 }
 
 static void listDdr(std::string& list_str, std::vector<std::vector<uint8_t>>& list)
@@ -199,8 +261,11 @@ usage(const std::string& cmd, const std::string& reason, const struct option* lo
 	else
 		std::cout << "  --network NETWORK       Model name to display" << std::endl;
 
-	std::cout << "  --resizeType TYPE [N]   Resize algorithm and optional size, defaults to 'PanScan 224 224'"
-	          << std::endl;
+	std::cout
+	    << "  --resizeType TYPE [N]   Resize algorithm and optional size, defaults to 'PanScan 224 224'\n"
+	    << "                          PanScan: resize shortest side, center crop\n"
+	    << "                          Letterbox: resize longest side, pad with gray (ultralytics)"
+	    << std::endl;
 	std::cout << "  --std STD               Per-channel pixel std-dev (space-separated), defaults to 255"
 	          << std::endl;
 
@@ -245,6 +310,23 @@ usage(const std::string& cmd, const std::string& reason, const struct option* lo
 	if (has_option(long_opts, OPT_USE_SNAPSHOT_GOLD))
 		std::cout << "  --useSnapshotGold       Use the snapshot's built-in gold files for validation"
 		          << std::endl;
+
+	if (has_option(long_opts, OPT_POSTPROCESS))
+	{
+		std::cout << "  --postprocess           Run and time the YOLO postprocess (decode + NMS) on each "
+		             "image, for\n"
+		          << "                          a YOLOv8 head, or a YOLOv5/YOLOX one with objectness\n"
+		          << "                          (requires --useOnnxSubgraphs)" << std::endl;
+		std::cout << "  --confThreshold T       Postprocess score threshold, defaults to 0.001 (COCO mAP)"
+		          << std::endl;
+		std::cout
+		    << "  --dumpCocoJson PATH     Postprocess and write the detections to PATH in COCO results\n"
+		    << "                          format (requires COCO-named images)" << std::endl;
+		std::cout
+		    << "  --classes LIST          COCO 80-class index of each model class, comma-separated, for a\n"
+		    << "                          model cut to a subset (e.g. 0,5 for VAISW_CLASSES=0,5)"
+		    << std::endl;
+	}
 }
 
 int read_options(int                  argc,
@@ -449,9 +531,57 @@ int read_options(int                  argc,
 			break;
 
 		case OPT_USE_SNAPSHOT_GOLD:
-			options.useSnapshotGold  = true;
-			options.useOnnxSubgraphs = true;
+			options.useSnapshotGold = true;
 			break;
+
+		case OPT_DUMP_COCO_JSON:
+			options.dumpCocoJson = optarg;
+			options.postprocess  = true;
+			break;
+
+		case OPT_POSTPROCESS:
+			options.postprocess = true;
+			break;
+
+		case OPT_CONF_THRESHOLD:
+		{
+			char* end;
+			errno           = 0;
+			float threshold = strtof(optarg, &end);
+			if (end == optarg || *end != '\0' || errno == ERANGE || !std::isfinite(threshold)
+			    || threshold < 0.0f || threshold > 1.0f)
+				return vart_ml_log_err_msg(vart_ml_error::CONFIG_BAD_ARGUMENT,
+				                           "--confThreshold expects a finite value in [0, 1], got '%s'.\n",
+				                           optarg);
+			options.confThreshold = threshold;
+			break;
+		}
+
+		case OPT_CLASSES:
+		{
+			options.classes.clear();
+			std::string s(optarg);
+			if (s.empty() || s.back() == ',')
+				return vart_ml_log_err_msg(
+				    vart_ml_error::CONFIG_BAD_ARGUMENT,
+				    "--classes expects a nonempty comma-separated list without a trailing comma, "
+				    "got '%s'.\n",
+				    optarg);
+			std::stringstream ss(s);
+			std::string       item;
+			while (std::getline(ss, item, ','))
+			{
+				char* end;
+				long  c = strtol(item.c_str(), &end, 10);
+				if (item.empty() || *end != '\0' || c < 0 || c >= 80)
+					return vart_ml_log_err_msg(vart_ml_error::CONFIG_BAD_ARGUMENT,
+					                           "--classes expects comma-separated class indices in [0, 80), "
+					                           "got '%s'.\n",
+					                           optarg);
+				options.classes.push_back(static_cast<int>(c));
+			}
+			break;
+		}
 		}
 	}
 
@@ -511,24 +641,96 @@ int read_images_options(struct options& options, size_t default_batchSize)
 
 	// Get paths of all required images if a directory was given.
 	if (!options.imgPath.empty() && options.images_paths.empty() && !options.useSnapshotGold)
-		for (size_t n = 0; n < options.nbImages; n += options.batchSize)
-			for (size_t b = 0; b < options.batchSize; b++)
-			{
-				std::stringstream num;
-				num << std::setfill('0') << std::setw(8) << std::to_string(n + b + 1);
-				options.images_paths.push_back(options.imgPath + "/ILSVRC2012_val_" + num.str() + ".JPEG");
-			}
+	{
+		size_t nbPaths = ((options.nbImages + options.batchSize - 1) / options.batchSize) * options.batchSize;
+
+		std::vector<std::string>            dir_images;
+		std::error_code                     ec;
+		std::filesystem::directory_iterator it(options.imgPath, ec), end;
+		for (; !ec && it != end; it.increment(ec))
+		{
+			bool is_file = it->is_regular_file(ec);
+			if (ec)
+				break;
+			if (!is_file)
+				continue;
+			std::string ext = it->path().extension().string();
+			std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+				return static_cast<char>(std::tolower(c));
+			});
+			if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp")
+				dir_images.push_back(it->path().string());
+		}
+
+		if (ec)
+			return vart_ml_log_err_msg(vart_ml_error::FILE_ACCESS_OPEN_FAILURE,
+			                           "Cannot read image directory %s: %s\n",
+			                           options.imgPath.c_str(),
+			                           ec.message().c_str());
+		if (dir_images.empty())
+			return vart_ml_log_err_msg(vart_ml_error::FILE_ACCESS_OPEN_FAILURE,
+			                           "No images found in directory %s\n",
+			                           options.imgPath.c_str());
+
+		std::sort(dir_images.begin(), dir_images.end());
+
+		if (dir_images.size() < nbPaths)
+			vart_ml_log(LOG_WARN,
+			            "Only %zu images found in %s, %zu requested: images will be reused\n",
+			            dir_images.size(),
+			            options.imgPath.c_str(),
+			            nbPaths);
+
+		for (size_t n = 0; n < nbPaths; n++)
+			options.images_paths.push_back(dir_images[n % dir_images.size()]);
+	}
 	else if (options.useSnapshotGold)
 	{
 		if (!options.imgPath.empty() || !options.categories.empty() || !options.gold.empty())
 			vart_ml_log(LOG_WARN,
 			            "useSnapshotGold is enable, imgPath, labels and goldFile will be ignored\n");
 
-		options.goldFiles.resize(options.snapshots.size());
+		options.inputGoldFiles.resize(options.snapshots.size());
+		options.outputGoldFiles.resize(options.snapshots.size());
 		options.data_types.resize(options.snapshots.size());
+		options.gold_rtol.resize(options.snapshots.size(), 1e-5f);
+		options.gold_atol.resize(options.snapshots.size(), 0.01f);
 		for (size_t i = 0; i < options.snapshots.size(); i++)
 		{
 			std::string snapshot_path = options.snapshots[i] + "/embedded_export/";
+
+			std::string   tol_path = snapshot_path + "tolerance.txt";
+			std::ifstream tol_file(tol_path);
+			if (tol_file.is_open())
+			{
+				std::string line;
+				while (std::getline(tol_file, line))
+				{
+					if (line.empty() || line[0] == '#')
+						continue;
+					std::istringstream iss(line);
+					float              rtol, atol;
+					if (iss >> rtol >> atol)
+					{
+						options.gold_rtol[i] = rtol;
+						options.gold_atol[i] = atol;
+					}
+					break;
+				}
+			}
+			if (getenv("GOLD_RTOL"))
+				options.gold_rtol[i] = std::stof(getenv("GOLD_RTOL"));
+			if (getenv("GOLD_ATOL"))
+				options.gold_atol[i] = std::stof(getenv("GOLD_ATOL"));
+
+			if (!std::filesystem::is_directory(snapshot_path + "golds/inputs")
+			    || !std::filesystem::is_directory(snapshot_path + "golds/outputs"))
+			{
+				vart_ml_log(LOG_WARN,
+				            "useSnapshotGold: skipping %s — golds/inputs or golds/outputs not found\n",
+				            options.snapshots[i].c_str());
+				continue;
+			}
 
 			std::vector<std::string> inputs_path;
 			for (const auto& entry : std::filesystem::directory_iterator(snapshot_path + "golds/inputs"))
@@ -540,7 +742,7 @@ int read_images_options(struct options& options, size_t default_batchSize)
 			{
 				auto [name, type]           = parse_gold(input_path, snapshot_path + "golds/inputs/");
 				options.data_types[i][name] = type;
-				options.goldFiles[i][name].push_back(input_path);
+				options.inputGoldFiles[i][name].push_back(input_path);
 			}
 
 			std::vector<std::string> outputs_path;
@@ -553,11 +755,57 @@ int read_images_options(struct options& options, size_t default_batchSize)
 			{
 				auto [name, type]           = parse_gold(output_path, snapshot_path + "golds/outputs/");
 				options.data_types[i][name] = type;
-				options.goldFiles[i][name].push_back(output_path);
+				options.outputGoldFiles[i][name].push_back(output_path);
 			}
 
-			if (options.goldFiles[i].begin()->second.size() * options.batchSize < options.nbImages)
-				options.nbImages = options.goldFiles[i].begin()->second.size() * options.batchSize;
+			// Add native-name aliases from input_translate / output_translate so that gold lookup
+			// works in native mode. Both maps use native_name -> gold_name convention.
+			{
+				std::ifstream main_json_file(snapshot_path + "main.json");
+				if (main_json_file.is_open())
+				{
+					json main_json = json::parse(main_json_file);
+					for (auto& [node_name, node] : main_json.items())
+					{
+						if (!node.is_object() || !node.contains("layer"))
+							continue;
+						auto& params = node["layer"]["params"];
+
+						// input_translate maps HW tensor names to gold names — only needed in native input
+						// mode.
+						if (options.in_isNative && params.contains("input_translate"))
+							for (auto& [native_name, gold_name] : params["input_translate"].items())
+							{
+								std::string native_key = gold_file_name(native_name);
+								std::string gold_key   = gold_file_name(gold_name);
+								if (options.inputGoldFiles[i].count(gold_key))
+								{
+									options.inputGoldFiles[i][native_key] =
+									    options.inputGoldFiles[i].at(gold_key);
+									options.data_types[i][native_key] = options.data_types[i].at(gold_key);
+								}
+							}
+
+						// output_translate maps HW tensor names to gold names — only needed in native output
+						// mode.
+						if (options.out_isNative && params.contains("output_translate"))
+							for (auto& [native_name, gold_name] : params["output_translate"].items())
+							{
+								std::string native_key = gold_file_name(native_name);
+								std::string gold_key   = gold_file_name(gold_name);
+								if (options.outputGoldFiles[i].count(gold_key))
+								{
+									options.outputGoldFiles[i][native_key] =
+									    options.outputGoldFiles[i].at(gold_key);
+									options.data_types[i][native_key] = options.data_types[i].at(gold_key);
+								}
+							}
+					}
+				}
+			}
+
+			if (options.inputGoldFiles[i].begin()->second.size() * options.batchSize < options.nbImages)
+				options.nbImages = options.inputGoldFiles[i].begin()->second.size() * options.batchSize;
 		}
 	}
 
@@ -669,7 +917,7 @@ int allocate_ultrascale_batch_tensors(const struct options&                     
 	size_t nb_system             = std::any_cast<size_t>(runner->get_property("nb_systems"));
 	size_t batch_size_per_system = batch_size_per_core * nb_cores_per_system;
 
-	parent_info.size_in_bytes *= batch_size_per_system;
+	parent_info.allocation_size_in_bytes *= batch_size_per_system;
 
 	size_t filled = 0;
 	while (filled < batchSize_curr)
@@ -680,7 +928,8 @@ int allocate_ultrascale_batch_tensors(const struct options&                     
 
 			for (size_t s = 0; s < batch_size_per_system && filled < batchSize_curr; s++)
 			{
-				auto sub = runner->allocate_sub_tensor(parent, tensor_info, s * tensor_info.size_in_bytes);
+				auto sub = runner->allocate_sub_tensor(
+				    parent, tensor_info, s * tensor_info.allocation_size_in_bytes);
 				if (sub.get_virtual_address() == NULL)
 					return vart_ml_log_err_msg(
 					    vart_ml_error::DEVICE_DDR_MALLOC_FAILURE,
@@ -688,7 +937,7 @@ int allocate_ultrascale_batch_tensors(const struct options&                     
 					    "Pre-process-on-the-fly mode not supported by Ultrascale. Abort.\n",
 					    buffer_type,
 					    options.nbImages);
-				batch_tensors[filled].push_back(std::move(sub));
+				batch_tensors[filled].push_back(sub);
 				filled++;
 			}
 		}
@@ -708,13 +957,15 @@ static int preprocess(const struct options& options,
 	cv::Mat preprocessed = cv::Mat(height, width, CV_8UC3);
 	cv::Mat image        = cv::imread(image_path);
 
-	if (options.resizeType.first == "PanScan")
-	{
-		if (options.resizeType.second.size() >= 3)
-			panScan(image, preprocessed, height, width, options.resizeType.second[2]);
-		else
-			panScan(image, preprocessed, height, width, 0);
-	}
+	if (image.empty())
+		return vart_ml_log_err_msg(
+		    vart_ml_error::FILE_ACCESS_OPEN_FAILURE, "Cannot read image %s.\n", image_path.c_str());
+
+	auto g = resizeGeometry(options, image.rows, image.cols, height, width);
+	if (isResizeType(options, "panscan"))
+		panScan(image, preprocessed, g, height, width);
+	else if (isResizeType(options, "letterbox"))
+		letterbox(image, preprocessed, g, height, width);
 	else
 		return vart_ml_log_err_msg(vart_ml_error::TOOLS_BAD_ARG,
 		                           "Resize type %s is not supported.\n",
@@ -748,9 +999,7 @@ static int clip(int x, int min, int max)
 	return x;
 }
 
-// Returns the [H, W, C] shape to use for preprocessing a native-format tensor,
-// accounting for the tiled memory layouts used by the NPU.
-static std::array<uint32_t, 3> native_hwc_shape(const vart::NpuTensorInfo& info)
+std::array<uint32_t, 3> native_hwc_shape(const vart::NpuTensorInfo& info)
 {
 	const auto& s = info.shape;
 	switch (info.memory_layout)
@@ -761,6 +1010,14 @@ static std::array<uint32_t, 3> native_hwc_shape(const vart::NpuTensorInfo& info)
 		return { s[1] * s[2], s[3], s[4] * s[5] };
 	case vart::MemoryLayout::NH2C4HWC:
 		return { s[1] * s[3], s[4], s[2] * s[5] };
+	case vart::MemoryLayout::NC4HW4:
+	case vart::MemoryLayout::NC8HW8:
+	case vart::MemoryLayout::NCHWC4:
+	case vart::MemoryLayout::NCHWC8:
+		return { s[2], s[3], s[1] * s[4] };
+	case vart::MemoryLayout::NCC4HW:
+	case vart::MemoryLayout::NCC8HW:
+		return { s[3], s[4], s[1] * s[2] };
 	default:
 		return { s[1], s[2], s[3] };
 	}
@@ -781,16 +1038,16 @@ int preprocess_batch(const struct options&                      options,
 		{
 			if (options.images_paths.empty())
 			{
-				if (dummy_image.size() < in_tensors[b][i].get_info().size_in_bytes)
+				if (dummy_image.size() < in_tensors[b][i].get_info().allocation_size_in_bytes)
 				{
 					size_t curr_size = dummy_image.size();
-					for (size_t d = curr_size; d < in_tensors[b][i].get_info().size_in_bytes; d++)
+					for (size_t d = curr_size; d < in_tensors[b][i].get_info().allocation_size_in_bytes; d++)
 						dummy_image.push_back(rand() % 256);
 				}
 
 				memcpy(in_tensors[b][i].get_virtual_address(),
 				       dummy_image.data(),
-				       in_tensors[b][i].get_info().size_in_bytes);
+				       in_tensors[b][i].get_info().allocation_size_in_bytes);
 			}
 			else if (options.in_isNative)
 			{
@@ -885,7 +1142,7 @@ void compare_gold(const struct options&                  options,
                   size_t                                 first_image_index,
                   const std::vector<std::vector<float>>& results,
                   size_t&                                nbComparedImages,
-                  float                                  accuracy[2],
+                  std::pair<float, float>&               accuracy,
                   const std::string&                     network)
 {
 	// Without the categories or the gold, the accuracy can not be calculated.
@@ -912,8 +1169,8 @@ void compare_gold(const struct options&                  options,
 			--nbComparedImages;
 		else if (goldResult->second == options.categories[top5[0].first])
 		{
-			accuracy[0]++;
-			accuracy[1]++;
+			accuracy.first++;
+			accuracy.second++;
 			color[0] = green;
 		}
 		else
@@ -922,10 +1179,10 @@ void compare_gold(const struct options&                  options,
 			{
 				if (goldResult->second == options.categories[top5[i].first])
 				{
-					accuracy[1]++;
+					accuracy.second++;
 					if (top5[0].second == top5[i].second)
 					{
-						accuracy[0]++;
+						accuracy.first++;
 						color[i] = green;
 					}
 					else
@@ -961,18 +1218,22 @@ void compare_gold(const struct options&                  options,
 	}
 }
 
-void print_accuracy_summary_headless(const std::string& network, float accuracy[2], size_t nbComparedImages)
+void print_accuracy_summary_headless(const std::string&             network,
+                                     const std::pair<float, float>& accuracy,
+                                     size_t                         nbComparedImages)
 {
 	std::cout << std::fixed << std::setprecision(2);
-	std::cout << "[AMD] [" << network << "TEST top1] " << 100 * accuracy[0] / nbComparedImages << "% passed."
-	          << std::endl;
-	std::cout << "[AMD] [" << network << "TEST top5] " << 100 * accuracy[1] / nbComparedImages << "% passed."
-	          << std::endl;
-	std::cout << "[AMD] [" << network << "ALL TESTS] " << 100 * accuracy[0] / nbComparedImages << "% passed."
-	          << std::endl;
+	std::cout << "[AMD] [" << network << "TEST top1] " << 100 * accuracy.first / nbComparedImages
+	          << "% passed." << std::endl;
+	std::cout << "[AMD] [" << network << "TEST top5] " << 100 * accuracy.second / nbComparedImages
+	          << "% passed." << std::endl;
+	std::cout << "[AMD] [" << network << "ALL TESTS] " << 100 * accuracy.first / nbComparedImages
+	          << "% passed." << std::endl;
 }
 
-void print_accuracy_summary(const std::string& network, float accuracy[2], size_t nbComparedImages)
+void print_accuracy_summary(const std::string&             network,
+                            const std::pair<float, float>& accuracy,
+                            size_t                         nbComparedImages)
 {
 	// Set network name used for accuracy section. Use tabulation as default if none given.
 	std::string network_accur = (network.empty()) ? "" : (network + ' ');
@@ -986,8 +1247,9 @@ void print_accuracy_summary(const std::string& network, float accuracy[2], size_
 size_t get_min_or_max_batch_size(bool is_max, std::vector<std::shared_ptr<vart::Runner>>& runners)
 {
 	std::vector<size_t> batch_size(runners.size());
-	std::transform(
-	    runners.begin(), runners.end(), batch_size.begin(), [](auto& x) { return x->get_batch_size(); });
+	std::transform(runners.begin(), runners.end(), batch_size.begin(), [](auto& x) {
+		return x->get_batch_size(vart::TensorDirection::INPUT);
+	});
 	if (is_max)
 		return *std::max_element(batch_size.begin(), batch_size.end());
 	else
@@ -996,7 +1258,8 @@ size_t get_min_or_max_batch_size(bool is_max, std::vector<std::shared_ptr<vart::
 
 std::vector<std::vector<vart::NpuTensor>> allocate_tensor_buffers(std::shared_ptr<vart::Runner> runner,
                                                                   vart::TensorDirection         direction,
-                                                                  size_t                        batch_size)
+                                                                  size_t                        batch_size,
+                                                                  cpu_buffer_pool&              cpu_buffers)
 {
 	std::vector<std::vector<vart::NpuTensor>> tensors(batch_size);
 	size_t num_tensors = (direction == vart::TensorDirection::INPUT) ? runner->get_num_input_tensors()
@@ -1006,7 +1269,7 @@ std::vector<std::vector<vart::NpuTensor>> allocate_tensor_buffers(std::shared_pt
 		for (size_t i = 0; i < num_tensors; i++)
 		{
 			auto  info = runner->get_tensors_info(direction, vart::TensorType::CPU)[i];
-			auto* buf  = std::malloc(info.size_in_bytes);
+			auto* buf  = cpu_buffers.allocate(info.allocation_size_in_bytes);
 			tensors[b].push_back(vart::NpuTensor(info, buf, vart::MemoryType::USER_POINTER_CMA));
 		}
 
@@ -1017,7 +1280,7 @@ void fill_dummy_buffers(std::vector<std::vector<vart::NpuTensor>>& tensors)
 {
 	for (size_t b = 0; b < tensors.size(); b++)
 		for (size_t i = 0; i < tensors[b].size(); i++)
-			for (size_t d = 0; d < tensors[b][i].get_info().size_in_bytes; d++)
+			for (size_t d = 0; d < tensors[b][i].get_info().allocation_size_in_bytes; d++)
 				((uint8_t*)tensors[b][i].get_virtual_address())[d] = rand() % 256;
 }
 
@@ -1179,7 +1442,7 @@ std::map<uint8_t, size_t> compute_npu_ddr_needed_per_bank(const std::vector<vart
 
 		for (size_t b = 0; b < batchSize_curr; b++)
 			for (size_t i = 0; i < tensors.size(); i++)
-				bytes_per_bank[ddr_list[(b + i) % ddr_list.size()]] += tensors[i].size_in_bytes;
+				bytes_per_bank[ddr_list[(b + i) % ddr_list.size()]] += tensors[i].allocation_size_in_bytes;
 	}
 
 	return bytes_per_bank;
@@ -1189,7 +1452,7 @@ int check_mem_budget(size_t needed_all,
                      size_t needed_fly,
                      size_t onnx_scratch,
                      size_t nbBatches,
-                     int&   inbuf_alloc_fail)
+                     bool&  inbuf_alloc_fail)
 {
 	MemInfo mi       = read_meminfo();
 	size_t  mem_free = (mi.mem_available_bytes > onnx_scratch) ? mi.mem_available_bytes - onnx_scratch : 0;
@@ -1226,7 +1489,7 @@ int check_npu_ddr_budget(const std::map<uint8_t, size_t>& needed_all,
                          const std::map<uint8_t, size_t>& needed_fly,
                          std::shared_ptr<vart::Runner>    runner,
                          size_t                           nbBatches,
-                         int&                             inbuf_alloc_fail)
+                         bool&                            inbuf_alloc_fail)
 {
 	MemBudgetResult result     = MemBudgetResult::OK;
 	size_t          worst_free = 0;

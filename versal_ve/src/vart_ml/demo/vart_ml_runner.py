@@ -230,6 +230,50 @@ def graph_input_consumed_by_onnx_subgraph(snapshot_dir):
     return False
 
 
+def _input_format_supported_by_arm_chain(snapshot_dir, requested_input_format):
+    """Return whether every graph input can be served as requested_input_format.
+
+    The runner only accepts a format other than the snapshot's when an input
+    transpose already produces it and can be removed. A chain that starts at
+    NCHW and ends at NCHWc cannot take NHWC.
+    """
+    _, main = _load_embedded_export(snapshot_dir)
+    consumers = {}
+    for node in main.values():
+        if not isinstance(node, dict):
+            continue
+        if node.get("execution", {}).get("device") != "ON_ARM":
+            continue
+        inputs = node.get("inputs") or []
+        if inputs:
+            consumers[inputs[0]] = node
+
+    for name in get_snapshot_input_names(snapshot_dir):
+        node = consumers.get(name)
+        if node is None:
+            continue
+        if node["layer"]["params"].get("input_format") == requested_input_format:
+            continue
+        supported = False
+        seen = set()
+        while node is not None and id(node) not in seen:
+            seen.add(id(node))
+            params = node["layer"]["params"]
+            if params.get("type") == "SLICE":
+                break
+            if (
+                params.get("type") == "TRANSPOSE"
+                and params.get("output_format") == requested_input_format
+            ):
+                supported = True
+                break
+            outputs = node.get("outputs") or []
+            node = consumers.get(outputs[0]) if outputs else None
+        if not supported:
+            return False
+    return True
+
+
 def get_snapshot_input_format(snapshot_dir, requested_input_format):
     """Return effective input format for one snapshot."""
     if requested_input_format == "from_snapshot":
@@ -269,6 +313,13 @@ def get_snapshot_input_format(snapshot_dir, requested_input_format):
         print(
             f"Warning: snapshot {snapshot_dir} has a boundary RESHAPE arm op. "
             f"Ignoring --input_format {requested_input_format}, using from_snapshot instead."
+        )
+        return "from_snapshot"
+
+    if not _input_format_supported_by_arm_chain(snapshot_dir, requested_input_format):
+        print(
+            f"Warning: snapshot {snapshot_dir} cannot take input format "
+            f"{requested_input_format}. Ignoring --input_format, using from_snapshot instead."
         )
         return "from_snapshot"
 
@@ -315,6 +366,16 @@ def _parse_gold_filename(filename):
     return name, batch_idx
 
 
+def _gold_file_name(tensor_name):
+    """Tensor names from main.json hold '/', which the dump replaces to stay a filename.
+
+    Mirrors pyvaisw's dump_qtensor (maths/pyVaisw/pyvaisw/quantizationv2/utils.py).
+    """
+    if tensor_name.startswith("/"):
+        tensor_name = tensor_name[1:]
+    return tensor_name.replace("/", "_")
+
+
 def _load_gold_dir(gold_dir, tensor_names):
     """Load ``.npy`` gold files from *gold_dir*, returning ``batches[batch_idx][tensor_idx]``."""
     files_by_name = {}
@@ -330,10 +391,12 @@ def _load_gold_dir(gold_dir, tensor_names):
     for b in range(nb_batches):
         tensors = []
         for tname in tensor_names:
-            assert tname in files_by_name and b in files_by_name[tname], (
-                f"Missing gold file for tensor '{tname}' batch {b} in {gold_dir}"
+            fname = _gold_file_name(tname)
+            assert fname in files_by_name and b in files_by_name[fname], (
+                f"Missing gold file for tensor '{tname}' (dumped as '{fname}') "
+                f"batch {b} in {gold_dir}"
             )
-            tensors.append(np.load(files_by_name[tname][b]))
+            tensors.append(np.load(files_by_name[fname][b]))
         batches.append(tensors)
     return batches
 
@@ -540,8 +603,8 @@ def reorder_tensor(tensor, from_layout, to_layout, to_shape=(), from_shape=None)
     ):
         pass
 
-    elif (from_layout == "NC4HW4") or (from_layout == "NC8HW8"):
-        bigPixel = 4 if (from_layout == "NC4HW4") else 8
+    elif from_layout in ("NC4HW4", "NCHWC4", "NC8HW8", "NCHWC8"):
+        bigPixel = 4 if from_layout in ("NC4HW4", "NCHWC4") else 8
 
         N, C, H, W, _ = tensor.shape
 
@@ -554,10 +617,10 @@ def reorder_tensor(tensor, from_layout, to_layout, to_shape=(), from_shape=None)
         p_idx = c_idx % bigPixel  # Position inside the bigPixel-wide block.
         block_idx = c_idx // bigPixel  # Which block it belongs to.
 
-        # Broadcast indices to N, H, W.
-        n_idx = np.arange(N)[:, None, None, None, None]
-        h_idx = np.arange(H)[None, None, :, None, None]
-        w_idx = np.arange(W)[None, None, None, :, None]
+        # Broadcast indices to (N, H, W, C).
+        n_idx = np.arange(N)[:, None, None, None]
+        h_idx = np.arange(H)[None, :, None, None]
+        w_idx = np.arange(W)[None, None, :, None]
 
         # Use advanced indexing to scatter into tmp.
         tmp[..., c_idx] = tensor[n_idx, block_idx, h_idx, w_idx, p_idx]
@@ -675,8 +738,8 @@ def reorder_tensor(tensor, from_layout, to_layout, to_shape=(), from_shape=None)
     elif to_layout == "NCHW":
         tensor = tensor.transpose((0, 3, 1, 2))
 
-    elif (to_layout == "NC4HW4") or (to_layout == "NC8HW8"):
-        bigPixel = 4 if (to_layout == "NC4HW4") else 8
+    elif to_layout in ("NC4HW4", "NCHWC4", "NC8HW8", "NCHWC8"):
+        bigPixel = 4 if to_layout in ("NC4HW4", "NCHWC4") else 8
 
         N, H, W, C = tensor.shape
 
@@ -860,7 +923,7 @@ def process_input(args, runners, inputs, input_shape_formats, ddr_bufs=None, inp
                 N = input[i].shape[0]
                 native_shape_format = runner.input_native_shape_formats[i]
 
-                if native_shape_format in ["NCHW", "NC4HW4", "NC8HW8"]:
+                if native_shape_format in ["NCHW", "NC4HW4", "NCHWC4", "NC8HW8", "NCHWC8"]:
                     padding = runner.input_native_shape[i][1] - input[i].shape[1]
                     if padding:
                         pad = np.zeros(
@@ -947,7 +1010,7 @@ def process_input(args, runners, inputs, input_shape_formats, ddr_bufs=None, inp
 def get_channel_idx(layout):
     """Get channel index in shape from layout."""
 
-    if layout in ["NC", "NCH", "NCHW", "NC4HW4", "NC8HW8"]:
+    if layout in ["NC", "NCH", "NCHW", "NC4HW4", "NCHWC4", "NC8HW8", "NCHWC8"]:
         return 1
 
     if layout in ["NHC"]:
@@ -1008,22 +1071,26 @@ def process_output(
         )
 
         # Slice channels if needed
-        channel_idx = get_channel_idx(output_shape_formats[i])
-        if channel_idx != -1:
-            reshape_channel = None
-            if output_reshapes is not None and output_reshapes[i] is not None:
-                reshape_channel = output_reshapes[i][1]
+        for channel_idx in range(len(output_shapes[i])):
+            if (
+                outputs[i].shape[channel_idx] != output_shapes[i][channel_idx]
+                and output_reshapes is None
+                or channel_idx == get_channel_idx(output_shape_formats[i])
+            ):
+                reshape_channel = None
+                if output_reshapes is not None and output_reshapes[i] is not None:
+                    reshape_channel = output_reshapes[i][1]
 
-            target_channel_size = (
-                reshape_channel
-                if reshape_channel is not None
-                else runner.output_shapes[i][channel_idx]
-            )
+                target_channel_size = (
+                    reshape_channel
+                    if reshape_channel is not None
+                    else runner.output_shapes[i][channel_idx]
+                )
 
-            if outputs[i].shape[channel_idx] > target_channel_size:
-                slices = [slice(None)] * outputs[i].ndim
-                slices[channel_idx] = slice(0, target_channel_size)
-                outputs[i] = outputs[i][tuple(slices)]
+                if outputs[i].shape[channel_idx] > target_channel_size:
+                    slices = [slice(None)] * outputs[i].ndim
+                    slices[channel_idx] = slice(0, target_channel_size)
+                    outputs[i] = outputs[i][tuple(slices)]
 
         # Dequantize
         if outputs[i].itemsize == 1:

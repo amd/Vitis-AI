@@ -1,14 +1,14 @@
+# ===========================================================
+# Copyright(C) 2025-2026 Advanced Micro Devices Inc.  All Rights Reserved.
+# ===========================================================
+
 set project_name $::env(PROJECT_NAME)
 #set project_name example_design
 # Create platform project
-create_project $project_name . -part $::env(CHIP_PART) -force
 set_param board.repoPaths ./boardRepo
+create_project $project_name . -part $::env(CHIP_PART) -force
 
-#Rev B1 board
-#set my_board [get_board_parts xilinx.com:vek280_es:part0:* -latest_file_version]
-
-#Production Board
-set my_board [get_board_parts xilinx.com:vek280:part0:* -latest_file_version]
+set my_board [get_board_parts $::env(BOARD_PART) -latest_file_version]
 
 set_property board_part $my_board [current_project]
 

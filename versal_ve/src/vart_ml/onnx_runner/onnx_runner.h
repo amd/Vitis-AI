@@ -20,6 +20,14 @@
 
 #include <inttypes.h>
 #include <stddef.h>
+#include <vector>
+
+// A supplied buffer and its available capacity in bytes.
+struct onnx_buffer
+{
+	void*  data;
+	size_t capacity;
+};
 
 enum transput_type
 {
@@ -102,23 +110,25 @@ int onnx_destroy_node(struct onnx_context_node onnx_context_node);
  * latters are omitted, input and output buffers must be given in the order defined by the onnx model.
  *
  * @details Input/output shapes of the buffers are optional as they are read in the onnx file. If a shape
- * contains variable dimensions (represented by -1), the argument is required.
+ * contains variable dimensions (represented by -1), an override is required.
+ * An empty inner vector uses the model shape for that tensor; supplied overrides
+ * must match the model rank.
  *
  * @param[in] onnx_context_node Struct with OnnxRuntime session and transputs info.
  * @param[in] memory_info OrtMemoryInfo for tensor creation.
  * @param[in] input_names An array of the inputs names (optional).
- * @param[in] input_shapes An array of the inputs shapes (optional).
- * @param[in] inbufs Two-dimensional array of input values (allocated by user).
+ * @param[in] input_shapes Input shape overrides; an empty vector uses model shapes.
+ * @param[in] inbufs Input buffers and their capacities, one per model input.
  * @param[in] output_names An array of the outputs names (optional).
- * @param[in] output_shapes An array of the outputs shapes (optional).
- * @param[in] outbufs Two-dimensional array of output values (allocated by user).
+ * @param[in] output_shapes Output shape overrides; an empty vector uses model shapes.
+ * @param[in] outbufs Output buffers and their capacities, one per model output.
  * @return int The Vart ML error (vart_ml_error_id) code of the operation.
  */
-int onnx_run_inference(struct onnx_context_node onnx_context_node,
-                       const void*              memory_info,
-                       const char**             input_names,
-                       const int64_t**          input_shapes,
-                       void**                   inbufs,
-                       const char**             output_names,
-                       const int64_t**          output_shapes,
-                       void**                   outbufs);
+int onnx_run_inference(struct onnx_context_node                 onnx_context_node,
+                       const void*                              memory_info,
+                       const char**                             input_names,
+                       const std::vector<std::vector<int64_t>>& input_shapes,
+                       const std::vector<onnx_buffer>&          inbufs,
+                       const char**                             output_names,
+                       const std::vector<std::vector<int64_t>>& output_shapes,
+                       const std::vector<onnx_buffer>&          outbufs);

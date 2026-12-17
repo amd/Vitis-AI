@@ -21,7 +21,10 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <sys/types.h>
 
+#include "kernel_runner/kernel_runner.h"
+#include "onnx_runner/onnx_runner.h"
 #include "utils/log.h"
 #include "utils/stats.h"
 #include "vart_runner_factory.hpp"
@@ -37,6 +40,7 @@ enum class NodeExecutionMode
 {
 	NPU,
 	ONNX,
+	CPU,
 };
 
 /**
@@ -78,6 +82,7 @@ struct arm_ops
 	std::vector<uint32_t> input_shape;
 	std::vector<uint32_t> input_strides;
 	size_t                input_size;
+	size_t                input_size_in_bytes; // Required source capacity per frame, including padding.
 	DataType              input_data_type;
 	/* Output infos */
 	std::string           output_name;
@@ -85,7 +90,7 @@ struct arm_ops
 	std::vector<uint32_t> output_shape;
 	std::vector<uint32_t> output_strides;
 	size_t                output_size;
-	size_t                output_size_in_bytes;
+	size_t                output_size_in_bytes; // Required destination capacity per frame, including padding.
 	DataType              output_data_type;
 };
 
@@ -105,23 +110,26 @@ struct node_desc
 	std::vector<std::string> output_tensors_name; /**< Vector of output tensors. */
 	NodeExtLinkMode link_mode_in;  /* Link mode for the potential external input tensors of the node. */
 	NodeExtLinkMode link_mode_out; /* Link mode for the potential external output tensors of the node. */
-	void*           context_ptr;   /**< Pointer to an execution mode specific context. Points to
-	                                    a npu_snapshot_t for NPU nodes. Points to a
-	                                    struct onnx_context_node for ONNX nodes. */
-	bool pl_node;                  /* The ouput of the node is linked to a pl module */
+	void*           context_ptr = nullptr; /**< Pointer to an execution mode specific context. Points to
+	                                  a npu_snapshot_t for NPU nodes, a
+	                                  struct onnx_context_node for ONNX nodes, or a
+	                                  struct kernel_context_node for CPU kernel nodes
+	                                  (NULL when forced to CPU without a kernel). */
+
+	bool pl_node; /* The ouput of the node is linked to a pl module */
 
 	// [nb_threads][nb_sys][nb_input/nb_output (V1 and V2) or nbuf_size (AIEML_V1C)]
 	std::vector<std::vector<std::vector<uint64_t>>> nbuf;
 	// [nb threads][nb_sys][nb_cores][nb_inputs/outputs][batch_size]
 	std::vector<std::vector<std::vector<std::vector<std::vector<struct addr>>>>> input_ddr_addrs;
 	std::vector<std::vector<std::vector<std::vector<std::vector<struct addr>>>>> output_ddr_addrs;
-	/* ONNX-only: per-thread staging buffers [ctx_id][tensor_idx].
-	 * staging: full-batch buffer (size_in_bytes * batchSize_) passed to onnxruntime.
+	/* CPU/ONNX per-thread buffers with allocated capacities [ctx_id][tensor_idx].
+	 * staging: full-batch buffer sized for the larger CPU/HW representation.
 	 * tmp:     one-image bounce buffer for the non-packed XRT_BO unaligned-access workaround. */
-	std::vector<std::vector<void*>> onnx_staging_inputs;
-	std::vector<std::vector<void*>> onnx_staging_outputs;
-	std::vector<std::vector<void*>> onnx_tmp_inputs;
-	std::vector<std::vector<void*>> onnx_tmp_outputs;
+	std::vector<std::vector<onnx_buffer>> onnx_staging_inputs;
+	std::vector<std::vector<onnx_buffer>> onnx_staging_outputs;
+	std::vector<std::vector<onnx_buffer>> onnx_tmp_inputs;
+	std::vector<std::vector<onnx_buffer>> onnx_tmp_outputs;
 };
 
 static inline void check_err(int err)
@@ -220,8 +228,10 @@ class VartMLRunner : public Runner
 	const QuantParameters&            get_quant_parameters(const std::string& tensor_name) const override;
 	size_t                            get_num_input_tensors(void) const override;
 	size_t                            get_num_output_tensors(void) const override;
-	size_t                            get_batch_size(void) const override;
 	size_t                            get_batch_size(TensorDirection direction) const override;
+
+	[[deprecated("Use get_batch_size(TensorDirection) instead")]]
+	size_t get_batch_size(void) const override;
 
 	// Execution.
 	StatusCode execute(const std::vector<std::vector<NpuTensor>>& inputs,
@@ -249,8 +259,9 @@ class VartMLRunner : public Runner
 	struct job_slot_t
 	{
 		std::promise<StatusCode> promise;
-		int                      job_id;
-		bool                     is_pending;
+		std::future<StatusCode>  future     = promise.get_future();
+		bool                     is_waiting = false;
+		uint32_t                 job_id;
 		ExecuteAsyncCallback     cb;
 	};
 
@@ -266,6 +277,8 @@ class VartMLRunner : public Runner
 	bool        is_external_output(const std::string& output_name);
 	int         onnx_init(void);
 	int         onnx_init_node(struct node_desc& node);
+	int         kernel_init(void);
+	int         kernel_init_node(struct node_desc& node);
 	void        build_pl_nodes(const std::vector<std::string>& output_names);
 	int         set_npu_tensors(struct node_desc& node);
 	void        parse_graph_tensor(const std::string& key, const void* model_info, TensorDirection direction);
@@ -284,6 +297,7 @@ class VartMLRunner : public Runner
 	                      std::vector<struct arm_ops>& arm_ops_out,
 	                      const std::string&           tensor_name);
 	bool is_arm_ops_needed(const NpuTensor& npu_tensor);
+	bool is_arm_ops_needed(const NpuTensor& npu_tensor, uint64_t& phy_addr);
 	int
 	execute_arm_ops(const struct node_desc& node, size_t tid, arm_ops& arm_op, const void* src, void* dst);
 	int execute_arm_ops_in(const struct node_desc& node,
@@ -300,18 +314,49 @@ class VartMLRunner : public Runner
 	                        const struct addr&      ddr_addr);
 
 	// Execution.
+	size_t acquire_execution_context(ssize_t requested);
+	void   release_execution_context(size_t tid);
+	// RAII: construction claims a context; destruction releases it on every scope exit.
+	struct execution_context_guard
+	{
+		// A nested type has no implicit enclosing runner instance; retain its owner.
+		VartMLRunner& runner;
+		const size_t  tid;
+		execution_context_guard(VartMLRunner& runner, ssize_t requested)
+		    : runner(runner), tid(runner.acquire_execution_context(requested))
+		{
+		}
+		~execution_context_guard() { runner.release_execution_context(tid); }
+		// Copying would create two guards that release the same context.
+		execution_context_guard(const execution_context_guard&)            = delete;
+		execution_context_guard& operator=(const execution_context_guard&) = delete;
+	};
+	StatusCode validate_user_tensors(const std::vector<std::vector<NpuTensor>>& inputs,
+	                                 const std::vector<std::vector<NpuTensor>>& outputs) const noexcept;
+	StatusCode execute_job_safe(const std::vector<std::vector<NpuTensor>>& inputs,
+	                            std::vector<std::vector<NpuTensor>>&       outputs,
+	                            ssize_t                                    requested,
+	                            JobHandle                                  job_handle) noexcept;
 	StatusCode execute_job(const std::vector<std::vector<NpuTensor>>& inputs,
 	                       std::vector<std::vector<NpuTensor>>&       outputs,
 	                       size_t                                     tid,
 	                       JobHandle                                  job_handle);
-	int        execute_npu(const struct node_desc&                    node,
-	                       const std::vector<std::vector<NpuTensor>>& inputs,
-	                       std::vector<std::vector<NpuTensor>>&       outputs,
-	                       size_t                                     tid);
-	int        execute_onnx(const struct node_desc&                    node,
-	                        const std::vector<std::vector<NpuTensor>>& inputs,
-	                        std::vector<std::vector<NpuTensor>>&       outputs,
-	                        size_t                                     tid);
+	// Synchronize DMA-FD mappings before CPU input reads or after CPU output writes.
+	void sync_imported_buffers(const struct node_desc&                    node,
+	                           const std::vector<std::vector<NpuTensor>>& tensors,
+	                           TensorDirection                            direction);
+	int  execute_npu(const struct node_desc&                    node,
+	                 const std::vector<std::vector<NpuTensor>>& inputs,
+	                 std::vector<std::vector<NpuTensor>>&       outputs,
+	                 size_t                                     tid);
+	int  execute_onnx(const struct node_desc&                    node,
+	                  const std::vector<std::vector<NpuTensor>>& inputs,
+	                  std::vector<std::vector<NpuTensor>>&       outputs,
+	                  size_t                                     tid);
+	int  execute_cpu(const struct node_desc&                    node,
+	                 const std::vector<std::vector<NpuTensor>>& inputs,
+	                 std::vector<std::vector<NpuTensor>>&       outputs,
+	                 size_t                                     tid);
 
 	// Debug utils.
 	void dump_graph();
@@ -319,16 +364,24 @@ class VartMLRunner : public Runner
 
 	size_t compute_onnx_scratch_bytes(void) const;
 
+	struct _tpool_t;
+	using tpool_t = _tpool_t;
+
 	// Async execution handling.
+	JobHandle   submit_async(const std::vector<std::vector<NpuTensor>>& inputs,
+	                         std::vector<std::vector<NpuTensor>>&       outputs,
+	                         const ExecuteAsyncCallback&                cb) noexcept;
 	void        tpool_init(size_t nb_threads);
 	void        tpool_allocate_resources(void);
-	void        tpool_thread(size_t tid);
+	static void tpool_thread(VartMLRunner* runner, std::shared_ptr<tpool_t> tpool, size_t tid);
 	void        tpool_fill(void);
 	void        tpool_destroy(void);
+	void        release_resources();
 	size_t      get_thread_pool_size(void) const;
-	int         allocate_job_id(ExecuteAsyncCallback cb);
-	job_slot_t* find_job_slot(int job_id);
-	void        delete_job_slot(int job_id);
+	uint32_t    allocate_job_id(ExecuteAsyncCallback cb);
+	job_slot_t* claim_job_slot(uint32_t job_id, StatusCode& status);
+	void        release_job_waiter(uint32_t job_id);
+	void        delete_job_slot(uint32_t job_id);
 	void        notify_completion(JobHandle job_handle);
 
   private:
@@ -340,7 +393,7 @@ class VartMLRunner : public Runner
 		struct tpool_work*                         next;
 	} tpool_work_t;
 
-	typedef struct _tpool_t
+	struct _tpool_t
 	{
 		/* pool state */
 		std::vector<std::thread> threads;
@@ -350,7 +403,7 @@ class VartMLRunner : public Runner
 		std::mutex               queue_lock;
 		std::condition_variable  cond_var;
 		bool                     shutdown;
-	} tpool_t;
+	};
 
 	enum class TensorDirectionPriv
 	{
@@ -387,6 +440,10 @@ class VartMLRunner : public Runner
 	std::map<std::string, QuantParameters>                        quant_params_;
 	std::shared_ptr<tpool_t>                                      thread_pool_;
 	std::once_flag                                                tpool_fill_once_;
+	std::mutex                                                    execution_context_mutex_;
+	std::condition_variable                                       execution_context_cv_;
+	std::vector<uint8_t>
+	    execution_context_in_use_; // 0 = free, 1 = occupied; guarded by execution_context_mutex_.
 
 	// PL module specific
 	bool pl_ = false;
@@ -394,10 +451,14 @@ class VartMLRunner : public Runner
 	// Onnx specific.
 	void* onnx_context_global_ = NULL;
 
+	// CPU kernel specific.
+	void* kernel_context_global_ = NULL;
+
 	// Misc.
-	std::map<int, std::unique_ptr<job_slot_t>> slots_;
-	std::mutex                                 mtx_for_slots_;
-	std::unique_ptr<EmbeddedStats>             stats_;
-	int8_t                                     vcd_id_;
+	std::map<uint32_t, std::unique_ptr<job_slot_t>> slots_;
+	uint32_t                                        last_job_id_ = 0;
+	std::mutex                                      mtx_for_slots_;
+	std::unique_ptr<EmbeddedStats>                  stats_;
+	int8_t                                          vcd_id_;
 };
 } // namespace vart

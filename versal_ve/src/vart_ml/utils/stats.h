@@ -182,9 +182,12 @@ struct EmbeddedStats
 	 *
 	 * @param hash_ Hash of the subgraph.
 	 * @param name_ Name of the subgraph.
-	 * @param onnxSubGraph_ True if the subgraph is an ONNX one, otherwise it is a NPU one.
+	 * @param onnxSubGraph_ True if the subgraph is executed by ONNX Runtime on the CPU.
+	 *                      Mutually exclusive with kernelSubGraph_.
+	 * @param kernelSubGraph_       True if the subgraph is executed by a compiled CPU kernel
+	 *                      (not ONNX Runtime).  Mutually exclusive with onnxSubGraph_.
 	 */
-	void addSubGraph(int hash_, const std::string& name_, bool onnxSubGraph_);
+	void addSubGraph(int hash_, const std::string& name_, bool onnxSubGraph_, bool kernelSubGraph_ = false);
 
 	/**
 	 * @brief Set this subgraph as the first subgraph of the run.
@@ -307,6 +310,7 @@ struct EmbeddedStats
 		PerGraphInfo              info;
 		int                       nbNpuSubGraphs;
 		int                       nbOnnxSubGraphs;
+		int                       nbKernelSubGraphs;
 		std::vector<PerGraphInfo> subGraphs;
 	};
 

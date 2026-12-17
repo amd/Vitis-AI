@@ -59,4 +59,3 @@ install: install-io
 install-io:
 	install -d $(DESTDIR)$(PREFIX)/lib/
 	install $(io_TARGETS) $(DESTDIR)$(PREFIX)/lib/
-	install -D $(io_DIR)/io.h $(DESTDIR)$(PREFIX)/include/$(io_DIR)/io.h

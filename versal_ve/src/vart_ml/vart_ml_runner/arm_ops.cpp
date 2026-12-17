@@ -21,6 +21,7 @@
 #include "utils/stats.h"
 #include "utils/vcd_stats.h"
 #include "vart_ml_runner.hpp"
+#include "vart_npu_tensor_impl.hpp"
 
 #define ALIGN         4 // All address needs to be 4 bytes aligned
 #define IS_ALIGNED(x) ((x & (ALIGN - 1)) == 0)
@@ -755,7 +756,9 @@ int VartMLRunner::execute_arm_ops(const struct node_desc& node,
 			if (err)
 				return err;
 
-			quantize(arm_op, src, dst, 1);
+			err = quantize(arm_op, src, dst, 1);
+			if (err)
+				return err;
 
 			err = stats_->update_step(node.hash, EmbeddedStats::QUANTIZE);
 			if (err)
@@ -767,7 +770,9 @@ int VartMLRunner::execute_arm_ops(const struct node_desc& node,
 			if (err)
 				return err;
 
-			dequantize(arm_op, src, dst, 1);
+			err = dequantize(arm_op, src, dst, 1);
+			if (err)
+				return err;
 
 			err = stats_->update_step(node.hash, EmbeddedStats::DEQUANTIZE);
 			if (err)
@@ -804,7 +809,9 @@ int VartMLRunner::execute_arm_ops(const struct node_desc& node,
 		if (err)
 			return err;
 
-		dequantize(arm_op, src, dst, std::any_cast<float>(arm_op.parameter["scale"]));
+		err = dequantize(arm_op, src, dst, std::any_cast<float>(arm_op.parameter["scale"]));
+		if (err)
+			return err;
 
 		err = stats_->update_step(node.hash, EmbeddedStats::DEQUANTIZE);
 		if (err)
@@ -820,7 +827,9 @@ int VartMLRunner::execute_arm_ops(const struct node_desc& node,
 		if (err)
 			return err;
 
-		quantize(arm_op, src, dst, std::any_cast<float>(arm_op.parameter["scale"]));
+		err = quantize(arm_op, src, dst, std::any_cast<float>(arm_op.parameter["scale"]));
+		if (err)
+			return err;
 
 		err = stats_->update_step(node.hash, EmbeddedStats::QUANTIZE);
 		if (err)
@@ -880,13 +889,17 @@ int VartMLRunner::execute_arm_ops(const struct node_desc& node,
 
 bool VartMLRunner::is_arm_ops_needed(const NpuTensor& npu_tensor)
 {
-	uint64_t phy_addr = 0;
-	if (npu_tensor.get_memory_type() == MemoryType::XRT_BO)
-		phy_addr = npu_tensor.get_physical_address();
-	bool phy_addr_ok = phy_addr != 0 && IS_ALIGNED(phy_addr);
+	uint64_t phy_addr;
+	return is_arm_ops_needed(npu_tensor, phy_addr);
+}
 
-	return (npu_tensor.get_memory_type() != MemoryType::XRT_BO) || !phy_addr_ok
-	       || npu_tensor.get_info().tensor_type == TensorType::CPU;
+bool VartMLRunner::is_arm_ops_needed(const NpuTensor& npu_tensor, uint64_t& phy_addr)
+{
+	const bool ddr_backed = NpuTensorPrivAccess::has_ddr_backing(npu_tensor);
+	phy_addr              = ddr_backed ? npu_tensor.get_physical_address() : 0;
+	bool phy_addr_ok      = phy_addr != 0 && IS_ALIGNED(phy_addr);
+
+	return !ddr_backed || !phy_addr_ok || npu_tensor.get_info().tensor_type == TensorType::CPU;
 }
 
 int VartMLRunner::execute_arm_ops_in(const struct node_desc& node,
@@ -908,19 +921,30 @@ int VartMLRunner::execute_arm_ops_in(const struct node_desc& node,
 	const NpuTensorInfo& hw_tensor_info = get_tensor_info_by_name(npu_tensor.get_info().name, TensorType::HW);
 	if (arm_ops_to_run.empty())
 	{
+		// With no conversion, the source must fit the direct HW upload.
+		if (npu_tensor.get_info().allocation_size_in_bytes < hw_tensor_info.allocation_size_in_bytes)
+			return vart_ml_error::CONFIG_BAD_ARGUMENT;
+
 		if (check_user_config("debug.dump_IOs"))
-			dump_data(
-			    node.name, in_out, input_no, npu_tensor.get_virtual_address(), hw_tensor_info.size_in_bytes);
+			dump_data(node.name,
+			          in_out,
+			          input_no,
+			          npu_tensor.get_virtual_address(),
+			          hw_tensor_info.allocation_size_in_bytes);
 
 		vcd_event(vcd_context, NPU_WRITE_DDR, 1);
-		err = npu_write_ddr(
-		    ddr_addr, (const uint8_t*)npu_tensor.get_virtual_address(), hw_tensor_info.size_in_bytes);
+		err = npu_write_ddr(ddr_addr,
+		                    (const uint8_t*)npu_tensor.get_virtual_address(),
+		                    hw_tensor_info.allocation_size_in_bytes);
 		vcd_event(vcd_context, NPU_WRITE_DDR, 0);
 		if (err)
 			return err;
 	}
 	else
 	{
+		if (npu_tensor.get_info().allocation_size_in_bytes < arm_ops_to_run.front().input_size_in_bytes)
+			return vart_ml_error::CONFIG_BAD_ARGUMENT;
+
 		err = stats_->start_step(node.hash, EmbeddedStats::REORDER_IN);
 		if (err)
 			return err;
@@ -937,6 +961,8 @@ int VartMLRunner::execute_arm_ops_in(const struct node_desc& node,
 			if (i == 0)
 			{
 				arm_ops_output = arm_op_buf(std::malloc(arm_op_out_size), std::free);
+				if (!arm_ops_output)
+					return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
 
 				err = execute_arm_ops(node,
 				                      tid,
@@ -950,6 +976,8 @@ int VartMLRunner::execute_arm_ops_in(const struct node_desc& node,
 			{
 				arm_ops_input  = std::move(arm_ops_output);
 				arm_ops_output = arm_op_buf(std::malloc(arm_op_out_size), std::free);
+				if (!arm_ops_output)
+					return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
 
 				err =
 				    execute_arm_ops(node, tid, arm_ops_to_run[i], arm_ops_input.get(), arm_ops_output.get());
@@ -964,7 +992,8 @@ int VartMLRunner::execute_arm_ops_in(const struct node_desc& node,
 			return err;
 
 		if (check_user_config("debug.dump_IOs"))
-			dump_data(node.name, in_out, input_no, arm_ops_output.get(), hw_tensor_info.size_in_bytes);
+			dump_data(
+			    node.name, in_out, input_no, arm_ops_output.get(), hw_tensor_info.allocation_size_in_bytes);
 
 		vcd_event(vcd_context, NPU_WRITE_DDR, 1);
 		err = npu_write_ddr(ddr_addr, (const uint8_t*)arm_ops_output.get(), arm_op_out_size);
@@ -995,9 +1024,23 @@ int VartMLRunner::execute_arm_ops_out(const struct node_desc& node,
 	const NpuTensorInfo& hw_tensor_info = get_tensor_info_by_name(npu_tensor.get_info().name, TensorType::HW);
 	if (arm_ops_to_run.empty())
 	{
-		size_t read_sz = (npu_tensor.get_memory_type() == MemoryType::USER_POINTER_CMA)
-		                     ? npu_tensor.get_info().size_in_bytes
-		                     : hw_tensor_info.size_in_bytes;
+		// CPU tensors can omit trailing HW padding when no conversion is needed.
+		// Select the download span by representation, including imported CPU buffers.
+		size_t read_sz = (npu_tensor.get_info().tensor_type == TensorType::CPU
+		                  || npu_tensor.get_memory_type() == MemoryType::USER_POINTER_CMA)
+		                     ? npu_tensor.get_info().allocation_size_in_bytes
+		                     : hw_tensor_info.allocation_size_in_bytes;
+
+		// The download must fit both the HW source and caller destination.
+		if (read_sz > hw_tensor_info.allocation_size_in_bytes
+		    || read_sz > npu_tensor.get_info().allocation_size_in_bytes)
+			return vart_ml_log_err_msg(vart_ml_error::CONFIG_BAD_ARGUMENT,
+			                           "Invalid download buffer for tensor %s: requires %zu bytes, "
+			                           "HW capacity %zu, destination capacity %zu.\n",
+			                           npu_tensor.get_info().name.c_str(),
+			                           read_sz,
+			                           hw_tensor_info.allocation_size_in_bytes,
+			                           npu_tensor.get_info().allocation_size_in_bytes);
 
 		vcd_event(vcd_context, NPU_READ_DDR, 1);
 		err = npu_read_ddr(ddr_addr, (uint8_t*)npu_tensor.get_virtual_address(), read_sz);
@@ -1010,17 +1053,24 @@ int VartMLRunner::execute_arm_ops_out(const struct node_desc& node,
 	}
 	else
 	{
+		// The last selected operation writes directly into the caller's CPU buffer.
+		if (npu_tensor.get_info().allocation_size_in_bytes < arm_ops_to_run.back().output_size_in_bytes)
+			return vart_ml_error::CONFIG_BAD_ARGUMENT;
+
 		arm_op_buf arm_ops_input(nullptr, std::free);
-		arm_op_buf arm_ops_output(std::malloc(hw_tensor_info.size_in_bytes), std::free);
+		arm_op_buf arm_ops_output(std::malloc(hw_tensor_info.allocation_size_in_bytes), std::free);
+		if (!arm_ops_output)
+			return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
 
 		vcd_event(vcd_context, NPU_READ_DDR, 1);
-		err = npu_read_ddr(ddr_addr, (uint8_t*)arm_ops_output.get(), hw_tensor_info.size_in_bytes);
+		err = npu_read_ddr(ddr_addr, (uint8_t*)arm_ops_output.get(), hw_tensor_info.allocation_size_in_bytes);
 		vcd_event(vcd_context, NPU_READ_DDR, 0);
 		if (err)
 			return err;
 
 		if (check_user_config("debug.dump_IOs"))
-			dump_data(node.name, in_out, output_no, arm_ops_output.get(), hw_tensor_info.size_in_bytes);
+			dump_data(
+			    node.name, in_out, output_no, arm_ops_output.get(), hw_tensor_info.allocation_size_in_bytes);
 
 		err = stats_->start_step(node.hash, EmbeddedStats::REORDER_OUT);
 		if (err)
@@ -1043,6 +1093,8 @@ int VartMLRunner::execute_arm_ops_out(const struct node_desc& node,
 			{
 				arm_ops_input  = std::move(arm_ops_output);
 				arm_ops_output = arm_op_buf(std::malloc(arm_ops_to_run[i].output_size_in_bytes), std::free);
+				if (!arm_ops_output)
+					return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
 
 				err =
 				    execute_arm_ops(node, tid, arm_ops_to_run[i], arm_ops_input.get(), arm_ops_output.get());

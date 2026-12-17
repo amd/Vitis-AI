@@ -21,7 +21,7 @@
 
 #define TIMESTAMP_OFFSET 0x0
 
-#define MAXDDRS               3
+#define MAXDDRS               5
 #define AIE_PER_COLUMN_VE2302 2
 
 #define MMCM_OFFSET         0x4
@@ -119,6 +119,15 @@
 #define TIMER_OFFSET_VERSAL(systemindex, coreindex) (0xf030 + CORE_OFFSET(systemindex, coreindex))
 #define TIMER_OFFSET_VERSAL_V1C                     0xf168
 #define CONFIG_OFFSET_VERSAL_V1C                    0xf16c
+
+// DDR base register offsets for Versal V2.
+#define VERSAL_BASE_MEM_BASE_V2             0x244
+#define VERSAL_BASE_MEM_OFFSET_V2(memindex) (VERSAL_BASE_MEM_BASE_V2 + (memindex) * 8)
+
+// DDR base and master-control DDR ID register offsets for AIEML_V1C.
+#define VERSAL_BASE_MEM_BASE_V1C             0xf1a4
+#define VERSAL_BASE_MEM_OFFSET_V1C(memindex) (VERSAL_BASE_MEM_BASE_V1C + (memindex) * 8)
+#define MCTRL_DDR_ID_V1C                     0xf1c4
 
 #define DEBUG_SYSMON_DDR_BASE_ADDR 0x10000
 #define TEMP_OFFSET                (DEBUG_SYSMON_DDR_BASE_ADDR)

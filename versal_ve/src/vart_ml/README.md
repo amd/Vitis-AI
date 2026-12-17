@@ -33,7 +33,7 @@ make install-tar    # This install rule will compress all installable components
                       This file should be untar on the board using command `tar xzf vart_ml_install.tar.gz -C /`
                       This command will overwrite the VART ML SW stack on the board.
 
-make install-sdk    # This will populate the petalinux sdk sysroot which is exported in the environment with compiled libraries and headers.
+make install-sdk    # This will populate the SDK sysroot which is exported in the environment with compiled libraries and headers.
                       This will be used when the same sdk is used for compiling applications based on this repo.
                       This step is not needed if only the VART ML SW stack needs to be updated on the board.
 ```

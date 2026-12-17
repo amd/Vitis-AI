@@ -21,6 +21,7 @@
 #include <cassert>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 #include <unordered_set>
@@ -33,8 +34,81 @@
 
 using json = nlohmann::json;
 
+/* CPU kernels are NEON code, built only for ARM targets (see
+ * kernel_runner/CMakeLists.txt). Elsewhere, nodes carrying a neon_kernel.json
+ * sidecar keep running through ONNX Runtime. */
+#if defined(__aarch64__) || defined(__arm__)
+static constexpr bool cpu_kernels_supported = true;
+#else
+static constexpr bool cpu_kernels_supported = false;
+#endif
+
 namespace vart
 {
+// Count one frame after a shape rewrite; dimension 0 is the batch dimension.
+static bool count_frame_elements(const std::vector<uint32_t>& shape, size_t& count)
+{
+	if (shape.empty())
+		return false;
+	count = 1;
+	for (size_t d = 1; d < shape.size(); d++)
+	{
+		if (shape[d] == 0 || count > std::numeric_limits<size_t>::max() / shape[d])
+			return false;
+		count *= shape[d];
+	}
+	return true;
+}
+
+// Compute required per-frame buffer capacities after operation merging and
+// stride changes. Layout operations include the full frame span and padding,
+// even when the kernel accesses only part of it. Execution checks and temporary
+// allocations use these precomputed sizes.
+static int finalize_arm_op_sizes(arm_ops& op)
+{
+	size_t   input_elements  = op.input_size;
+	size_t   output_elements = op.output_size;
+	DataType input_type      = op.input_data_type;
+	DataType output_type     = op.output_data_type;
+	switch (op.type)
+	{
+	case ArmOps::CAST:
+	case ArmOps::QUANTIZE:
+	case ArmOps::DEQUANTIZE:
+		// Conversion kernels read and write input_size elements.
+		output_elements = input_elements;
+		break;
+	case ArmOps::PAD:
+	case ArmOps::SLICE:
+	case ArmOps::TRANSPOSE:
+		if (op.input_strides.empty() || op.output_strides.empty())
+			return vart_ml_error::CONFIG_IRIZ_MALFORMED;
+		// strides[0] is the frame spacing in elements and includes padding.
+		// Require enough capacity for both the stored element count and frame span.
+		input_elements  = std::max(input_elements, static_cast<size_t>(op.input_strides[0]));
+		output_elements = std::max(output_elements, static_cast<size_t>(op.output_strides[0]));
+		// Layout kernels use one element type on both sides.
+		input_type = output_type = op.type == ArmOps::SLICE ? op.output_data_type : op.input_data_type;
+		break;
+	case ArmOps::RESHAPE:
+		// Reshapes resolved as views do not execute a conversion kernel.
+		break;
+	default:
+		return vart_ml_error::CONFIG_IRIZ_MALFORMED;
+	}
+
+	const size_t input_element_bytes  = get_data_type_size(input_type);
+	const size_t output_element_bytes = get_data_type_size(output_type);
+	if (input_element_bytes == 0 || output_element_bytes == 0
+	    || input_elements > std::numeric_limits<size_t>::max() / input_element_bytes
+	    || output_elements > std::numeric_limits<size_t>::max() / output_element_bytes)
+		return vart_ml_error::CONFIG_IRIZ_MALFORMED;
+
+	op.input_size_in_bytes  = input_elements * input_element_bytes;
+	op.output_size_in_bytes = output_elements * output_element_bytes;
+	return vart_ml_error::SUCCESS;
+}
+
 static void node_set_execution_mode(struct node_desc& node, const std::string& execution_mode)
 {
 	if (execution_mode == "CALL_ONNX")
@@ -167,10 +241,11 @@ int VartMLRunner::build_arm_op_in(struct node_desc&            node,
 	NpuTensorInfo& cpu_tensor = get_tensor_info_by_name(tensor_name, TensorType::CPU);
 	NpuTensorInfo& hw_tensor  = get_tensor_info_by_name(tensor_name, TensorType::HW);
 
-	hw_tensor.size       = arm_ops_in.back().output_size;
-	hw_tensor.shape      = arm_ops_in.back().output_shape;
-	hw_tensor.strides    = arm_ops_in.back().output_strides;
-	hw_tensor.strides[0] = hw_tensor.size_in_bytes / get_data_type_size(hw_tensor.data_type);
+	hw_tensor.size          = arm_ops_in.back().output_size;
+	hw_tensor.size_in_bytes = hw_tensor.size * get_data_type_size(hw_tensor.data_type);
+	hw_tensor.shape         = arm_ops_in.back().output_shape;
+	hw_tensor.strides       = arm_ops_in.back().output_strides;
+	hw_tensor.strides[0]    = hw_tensor.allocation_size_in_bytes / get_data_type_size(hw_tensor.data_type);
 
 	if (hw_tensor.shape.size() == 3)
 		hw_tensor.memory_layout = MemoryLayout::NHW;
@@ -238,7 +313,9 @@ int VartMLRunner::build_arm_op_in(struct node_desc&            node,
 					std::vector<uint32_t> permuted_shape(arm_ops_in[j].input_shape.size());
 					for (size_t p = 0; p < perm.size(); p++)
 						permuted_shape[p] = arm_ops_in[j].input_shape[perm[p]];
-					arm_ops_in[j].input_shape = permuted_shape;
+					arm_ops_in[j].input_shape          = permuted_shape;
+					arm_ops_in[j].input_memory_layout  = inputs_format;
+					arm_ops_in[j].output_memory_layout = inputs_format;
 
 					arm_ops_in[j].input_strides[arm_ops_in[j].input_strides.size() - 1] = 1;
 					for (ssize_t p = arm_ops_in[j].input_strides.size() - 2; p >= 0; p--)
@@ -261,6 +338,9 @@ int VartMLRunner::build_arm_op_in(struct node_desc&            node,
 					for (size_t p = 1; p < arm_ops_in[j].output_shape.size(); p++)
 						arm_ops_in[j].output_shape[p] =
 						    arm_ops_in[j].output_shape[p] + new_padding[p * 2 - 2] + new_padding[p * 2 - 1];
+					// Permuting the input preserves its count; new padding changes the output count.
+					if (!count_frame_elements(arm_ops_in[j].output_shape, arm_ops_in[j].output_size))
+						return vart_ml_error::CONFIG_IRIZ_MALFORMED;
 					for (ssize_t p = arm_ops_in[j].output_shape.size() - 2; p >= 0; p--)
 						arm_ops_in[j].output_strides[p] =
 						    arm_ops_in[j].output_strides[p + 1] * arm_ops_in[j].output_shape[p + 1];
@@ -283,8 +363,13 @@ int VartMLRunner::build_arm_op_in(struct node_desc&            node,
 		{
 			if (i != 0 && arm_ops_in[i - 1].type == ArmOps::PAD)
 			{
-				arm_ops_in[i].input_shape   = arm_ops_in[i - 1].input_shape;
-				arm_ops_in[i].input_strides = arm_ops_in[i - 1].input_strides;
+				// Preserve the merged operation's external input representation.
+				arm_ops_in[i].input_name          = arm_ops_in[i - 1].input_name;
+				arm_ops_in[i].input_memory_layout = arm_ops_in[i - 1].input_memory_layout;
+				arm_ops_in[i].input_shape         = arm_ops_in[i - 1].input_shape;
+				arm_ops_in[i].input_strides       = arm_ops_in[i - 1].input_strides;
+				arm_ops_in[i].input_size          = arm_ops_in[i - 1].input_size;
+				arm_ops_in[i].input_data_type     = arm_ops_in[i - 1].input_data_type;
 				// Erase unnecessary
 				arm_ops_in.erase(arm_ops_in.begin() + i - 1);
 				// Start looking from the beginning again.
@@ -294,8 +379,13 @@ int VartMLRunner::build_arm_op_in(struct node_desc&            node,
 
 			if ((i < arm_ops_in.size() - 1) && arm_ops_in[i + 1].type == ArmOps::PAD)
 			{
-				arm_ops_in[i].output_shape   = arm_ops_in[i + 1].output_shape;
-				arm_ops_in[i].output_strides = arm_ops_in[i + 1].output_strides;
+				// Preserve the merged operation's external output representation.
+				arm_ops_in[i].output_name          = arm_ops_in[i + 1].output_name;
+				arm_ops_in[i].output_memory_layout = arm_ops_in[i + 1].output_memory_layout;
+				arm_ops_in[i].output_shape         = arm_ops_in[i + 1].output_shape;
+				arm_ops_in[i].output_strides       = arm_ops_in[i + 1].output_strides;
+				arm_ops_in[i].output_size          = arm_ops_in[i + 1].output_size;
+				arm_ops_in[i].output_data_type     = arm_ops_in[i + 1].output_data_type;
 				// Erase unnecessary
 				arm_ops_in.erase(arm_ops_in.begin() + i + 1);
 				// Start looking from the beginning again.
@@ -335,10 +425,12 @@ int VartMLRunner::build_arm_op_out(struct node_desc&            node,
 		{
 			if (arm_ops_out.empty())
 			{
-				hw_tensor.size       = arm_ops[i].input_size;
-				hw_tensor.shape      = arm_ops[i].input_shape;
-				hw_tensor.strides    = arm_ops[i].input_strides;
-				hw_tensor.strides[0] = hw_tensor.size_in_bytes / get_data_type_size(hw_tensor.data_type);
+				hw_tensor.size          = arm_ops[i].input_size;
+				hw_tensor.size_in_bytes = hw_tensor.size * get_data_type_size(hw_tensor.data_type);
+				hw_tensor.shape         = arm_ops[i].input_shape;
+				hw_tensor.strides       = arm_ops[i].input_strides;
+				hw_tensor.strides[0] =
+				    hw_tensor.allocation_size_in_bytes / get_data_type_size(hw_tensor.data_type);
 
 				if (hw_tensor.shape.size() == 3)
 					hw_tensor.memory_layout = MemoryLayout::NHW;
@@ -430,7 +522,9 @@ int VartMLRunner::build_arm_op_out(struct node_desc&            node,
 						std::vector<uint32_t> permuted_shape(arm_ops_out[j].input_shape.size());
 						for (size_t p = 0; p < perm.size(); p++)
 							permuted_shape[p] = arm_ops_out[j].input_shape[perm[p]];
-						arm_ops_out[j].input_shape = permuted_shape;
+						arm_ops_out[j].input_shape          = permuted_shape;
+						arm_ops_out[j].input_memory_layout  = outputs_format;
+						arm_ops_out[j].output_memory_layout = outputs_format;
 
 						arm_ops_out[j].input_strides[arm_ops_out[j].input_strides.size() - 1] = 1;
 						for (ssize_t p = arm_ops_out[j].input_strides.size() - 2; p >= 0; p--)
@@ -454,6 +548,9 @@ int VartMLRunner::build_arm_op_out(struct node_desc&            node,
 							arm_ops_out[j].output_shape[p] = arm_ops_out[j].output_shape[p]
 							                                 + new_padding[p * 2 - 2]
 							                                 + new_padding[p * 2 - 1];
+						// Permuting the input preserves its count; new padding changes the output count.
+						if (!count_frame_elements(arm_ops_out[j].output_shape, arm_ops_out[j].output_size))
+							return vart_ml_error::CONFIG_IRIZ_MALFORMED;
 						for (ssize_t p = arm_ops_out[j].output_shape.size() - 2; p >= 0; p--)
 							arm_ops_out[j].output_strides[p] =
 							    arm_ops_out[j].output_strides[p + 1] * arm_ops_out[j].output_shape[p + 1];
@@ -478,8 +575,13 @@ int VartMLRunner::build_arm_op_out(struct node_desc&            node,
 		{
 			if (i != 0 && arm_ops_out[i - 1].type == ArmOps::PAD)
 			{
-				arm_ops_out[i].input_shape   = arm_ops_out[i - 1].input_shape;
-				arm_ops_out[i].input_strides = arm_ops_out[i - 1].input_strides;
+				// Preserve the merged operation's external input representation.
+				arm_ops_out[i].input_name          = arm_ops_out[i - 1].input_name;
+				arm_ops_out[i].input_memory_layout = arm_ops_out[i - 1].input_memory_layout;
+				arm_ops_out[i].input_shape         = arm_ops_out[i - 1].input_shape;
+				arm_ops_out[i].input_strides       = arm_ops_out[i - 1].input_strides;
+				arm_ops_out[i].input_size          = arm_ops_out[i - 1].input_size;
+				arm_ops_out[i].input_data_type     = arm_ops_out[i - 1].input_data_type;
 				// Erase unnecessary
 				arm_ops_out.erase(arm_ops_out.begin() + i - 1);
 				// Start looking from the beginning again.
@@ -489,8 +591,13 @@ int VartMLRunner::build_arm_op_out(struct node_desc&            node,
 
 			if ((i < arm_ops_out.size() - 1) && arm_ops_out[i + 1].type == ArmOps::PAD)
 			{
-				arm_ops_out[i].output_shape   = arm_ops_out[i + 1].output_shape;
-				arm_ops_out[i].output_strides = arm_ops_out[i + 1].output_strides;
+				// Preserve the merged operation's external output representation.
+				arm_ops_out[i].output_name          = arm_ops_out[i + 1].output_name;
+				arm_ops_out[i].output_memory_layout = arm_ops_out[i + 1].output_memory_layout;
+				arm_ops_out[i].output_shape         = arm_ops_out[i + 1].output_shape;
+				arm_ops_out[i].output_strides       = arm_ops_out[i + 1].output_strides;
+				arm_ops_out[i].output_size          = arm_ops_out[i + 1].output_size;
+				arm_ops_out[i].output_data_type     = arm_ops_out[i + 1].output_data_type;
 				// Erase unnecessary
 				arm_ops_out.erase(arm_ops_out.begin() + i + 1);
 				// Start looking from the beginning again.
@@ -509,8 +616,13 @@ int VartMLRunner::build_arm_op_out(struct node_desc&            node,
 		{
 			if (i != 0 && arm_ops_out[i - 1].type == ArmOps::SLICE)
 			{
-				arm_ops_out[i].input_shape   = arm_ops_out[i - 1].input_shape;
-				arm_ops_out[i].input_strides = arm_ops_out[i - 1].input_strides;
+				// Preserve the merged operation's external input representation.
+				arm_ops_out[i].input_name          = arm_ops_out[i - 1].input_name;
+				arm_ops_out[i].input_memory_layout = arm_ops_out[i - 1].input_memory_layout;
+				arm_ops_out[i].input_shape         = arm_ops_out[i - 1].input_shape;
+				arm_ops_out[i].input_strides       = arm_ops_out[i - 1].input_strides;
+				arm_ops_out[i].input_size          = arm_ops_out[i - 1].input_size;
+				arm_ops_out[i].input_data_type     = arm_ops_out[i - 1].input_data_type;
 
 				// Erase the SLICE.
 				arm_ops_out.erase(arm_ops_out.begin() + i - 1);
@@ -522,8 +634,13 @@ int VartMLRunner::build_arm_op_out(struct node_desc&            node,
 
 			if ((i < arm_ops_out.size() - 1) && arm_ops_out[i + 1].type == ArmOps::SLICE)
 			{
-				arm_ops_out[i].output_shape   = arm_ops_out[i + 1].output_shape;
-				arm_ops_out[i].output_strides = arm_ops_out[i + 1].output_strides;
+				// Preserve the merged operation's external output representation.
+				arm_ops_out[i].output_name          = arm_ops_out[i + 1].output_name;
+				arm_ops_out[i].output_memory_layout = arm_ops_out[i + 1].output_memory_layout;
+				arm_ops_out[i].output_shape         = arm_ops_out[i + 1].output_shape;
+				arm_ops_out[i].output_strides       = arm_ops_out[i + 1].output_strides;
+				arm_ops_out[i].output_size          = arm_ops_out[i + 1].output_size;
+				arm_ops_out[i].output_data_type     = arm_ops_out[i + 1].output_data_type;
 
 				// Erase the SLICE.
 				arm_ops_out.erase(arm_ops_out.begin() + i + 1);
@@ -561,7 +678,7 @@ bool VartMLRunner::is_external_output(const std::string& output_name)
 
 int VartMLRunner::onnx_init(void)
 {
-	onnx_context_global_ = (void*)malloc(sizeof(struct onnx_context_global));
+	onnx_context_global_ = (void*)calloc(1, sizeof(struct onnx_context_global));
 	if (onnx_context_global_ == NULL)
 		return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
 
@@ -580,9 +697,12 @@ int VartMLRunner::onnx_init_node(struct node_desc& node)
 	std::string onnx_path(model_path_ + node.name + '/' + filename + ".onnx");
 
 	struct onnx_context_node* onnx_context_node =
-	    (struct onnx_context_node*)malloc(sizeof(struct onnx_context_node));
+	    (struct onnx_context_node*)calloc(1, sizeof(struct onnx_context_node));
 	if (onnx_context_node == NULL)
 		return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
+
+	// Publish ownership before initialization so constructor cleanup also handles failures.
+	node.context_ptr = onnx_context_node;
 
 	const char* mem_arena_cfg = nullptr;
 	get_user_config("onnx.disableCpuMemArena", &mem_arena_cfg);
@@ -602,13 +722,85 @@ int VartMLRunner::onnx_init_node(struct node_desc& node)
 	                           onnx_context_node,
 	                           disable_cpu_mem_arena);
 
+	return err;
+}
+
+int VartMLRunner::kernel_init(void)
+{
+	kernel_context_global_ = (void*)malloc(sizeof(struct kernel_context_global));
+	if (kernel_context_global_ == NULL)
+		return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
+
+	return ::kernel_init((struct kernel_context_global*)kernel_context_global_);
+}
+
+int VartMLRunner::kernel_init_node(struct node_desc& node)
+{
+	vart_ml_log(LOG_INFO,
+	            "[CPU] node '%s': sidecar found, binding CPU kernel (%zu inputs, %zu outputs)\n",
+	            node.name.c_str(),
+	            node.input_tensors_name.size(),
+	            node.output_tensors_name.size());
+
+	// Initialize global kernel context if not done before.
+	if (kernel_context_global_ == NULL)
+	{
+		int err = this->kernel_init();
+		if (err)
+			return err;
+	}
+
+	std::vector<NpuTensorInfo> in_cpu_infos, in_hw_infos, out_cpu_infos, out_hw_infos;
+	for (const auto& name : node.input_tensors_name)
+	{
+		in_cpu_infos.push_back(get_tensor_info_by_name(name, TensorType::CPU));
+		in_hw_infos.push_back(get_tensor_info_by_name(name, TensorType::HW));
+	}
+	for (const auto& name : node.output_tensors_name)
+	{
+		out_cpu_infos.push_back(get_tensor_info_by_name(name, TensorType::CPU));
+		out_hw_infos.push_back(get_tensor_info_by_name(name, TensorType::HW));
+	}
+
+	struct kernel_context_node* kernel_context_node =
+	    (struct kernel_context_node*)malloc(sizeof(struct kernel_context_node));
+	if (kernel_context_node == NULL)
+		return vart_ml_error::SYSTEM_ERROR_MEM_ALLOC_FAILURE;
+
+	int err = ::kernel_init_node(model_path_ + node.name,
+	                             batchSize_,
+	                             in_cpu_infos,
+	                             in_hw_infos,
+	                             out_cpu_infos,
+	                             out_hw_infos,
+	                             *((struct kernel_context_global*)kernel_context_global_),
+	                             kernel_context_node);
 	if (err)
 	{
-		free(onnx_context_node);
+		free(kernel_context_node);
+		/* The snapshot explicitly requested a CPU kernel we could not deliver.
+		 * Falling back to ORT could silently produce wrong results, so this is
+		 * a hard error. */
+		vart_ml_log(LOG_WARN,
+		            "**Fallback to ORT**: CPU kernel activation failed for node '%s' (err=%d). "
+		            "Check that neon_kernel.json is valid and the contract is supported.\n",
+		            node.name.c_str(),
+		            err);
+
 		return err;
 	}
 
-	node.context_ptr = onnx_context_node;
+	// The kernel replaces the ONNX session.
+	onnx_destroy_node(*(struct onnx_context_node*)node.context_ptr);
+	free((struct onnx_context_node*)node.context_ptr);
+
+	node.context_ptr    = kernel_context_node;
+	node.execution_mode = NodeExecutionMode::CPU;
+
+	vart_ml_log(LOG_INFO,
+	            "[CPU] node '%s': kernel '%s' accepted — ORT replaced by CPU execution\n",
+	            node.name.c_str(),
+	            kernel_context_node->kernel_name);
 
 	return vart_ml_error::SUCCESS;
 }
@@ -649,8 +841,11 @@ void VartMLRunner::build_pl_nodes(const std::vector<std::string>& output_names)
 
 		cpu_tensor.size          = cpu_tensor.strides[0];
 		hw_tensor.size           = cpu_tensor.size;
-		cpu_tensor.size_in_bytes = cpu_tensor.strides[0] * get_data_type_size(cpu_tensor.data_type);
-		hw_tensor.size_in_bytes  = cpu_tensor.size_in_bytes;
+		cpu_tensor.size_in_bytes = cpu_tensor.size * get_data_type_size(cpu_tensor.data_type);
+		hw_tensor.size_in_bytes  = hw_tensor.size * get_data_type_size(hw_tensor.data_type);
+		cpu_tensor.allocation_size_in_bytes =
+		    cpu_tensor.strides[0] * get_data_type_size(cpu_tensor.data_type);
+		hw_tensor.allocation_size_in_bytes = cpu_tensor.allocation_size_in_bytes;
 
 		nodes_[0].output_tensors_name.push_back(output_name);
 
@@ -670,9 +865,10 @@ int VartMLRunner::set_npu_tensors(struct node_desc& node)
 		NpuTensorInfo& cpu_tensor = get_tensor_info_by_name(in_name, TensorType::CPU);
 		NpuTensorInfo& hw_tensor  = get_tensor_info_by_name(in_name, TensorType::HW);
 
-		hw_tensor.data_type     = to_data_type(npu_get_in_data_type(snap, i));
-		hw_tensor.size_in_bytes = npu_get_in_ddrimgsize(snap, i);
-		hw_tensor.strides[0]    = hw_tensor.size_in_bytes / get_data_type_size(hw_tensor.data_type);
+		hw_tensor.data_type                = to_data_type(npu_get_in_data_type(snap, i));
+		hw_tensor.size_in_bytes            = hw_tensor.size * get_data_type_size(hw_tensor.data_type);
+		hw_tensor.allocation_size_in_bytes = npu_get_in_ddrimgsize(snap, i);
+		hw_tensor.strides[0] = hw_tensor.allocation_size_in_bytes / get_data_type_size(hw_tensor.data_type);
 
 		if (hw_tensor.shape.size() == 2)
 			hw_tensor.memory_layout = MemoryLayout::NC;
@@ -695,9 +891,10 @@ int VartMLRunner::set_npu_tensors(struct node_desc& node)
 		NpuTensorInfo& cpu_tensor = get_tensor_info_by_name(out_name, TensorType::CPU);
 		NpuTensorInfo& hw_tensor  = get_tensor_info_by_name(out_name, TensorType::HW);
 
-		hw_tensor.data_type     = to_data_type(npu_get_out_data_type(snap, i));
-		hw_tensor.size_in_bytes = npu_get_out_ddrimgsize(snap, i);
-		hw_tensor.strides[0]    = hw_tensor.size_in_bytes / get_data_type_size(hw_tensor.data_type);
+		hw_tensor.data_type                = to_data_type(npu_get_out_data_type(snap, i));
+		hw_tensor.size_in_bytes            = hw_tensor.size * get_data_type_size(hw_tensor.data_type);
+		hw_tensor.allocation_size_in_bytes = npu_get_out_ddrimgsize(snap, i);
+		hw_tensor.strides[0] = hw_tensor.allocation_size_in_bytes / get_data_type_size(hw_tensor.data_type);
 
 		if (hw_tensor.shape.size() == 2)
 			hw_tensor.memory_layout = MemoryLayout::NC;
@@ -714,9 +911,10 @@ int VartMLRunner::set_npu_tensors(struct node_desc& node)
 
 		if (is_tensor_pl(snap, npu_get_out_name(snap, i)))
 		{
-			pl_                  = true;
-			node.pl_node         = true;
-			cpu_tensor.data_type = to_data_type(npu_get_out_data_type(snap, i));
+			pl_                      = true;
+			node.pl_node             = true;
+			cpu_tensor.data_type     = to_data_type(npu_get_out_data_type(snap, i));
+			cpu_tensor.size_in_bytes = cpu_tensor.size * get_data_type_size(cpu_tensor.data_type);
 		}
 	}
 
@@ -726,7 +924,7 @@ int VartMLRunner::set_npu_tensors(struct node_desc& node)
 		return err;
 
 	std::ostringstream oss;
-	if (arch == FpgaArchitecture::AIEML_V1C)
+	if (arch == FpgaArchitecture::AIEML_V1C || arch == FpgaArchitecture::AIEML_V2A)
 		oss << "board " << npu_get_boardname(snap->ip_idx)
 		    << " (AIE: " << npu_get_nbcolumns(snap->ip_idx) * npu_get_nbaiepercolumn(snap->ip_idx) << " = "
 		    << npu_get_nbcolumns(snap->ip_idx) << "x" << npu_get_nbaiepercolumn(snap->ip_idx) << ")";
@@ -770,17 +968,18 @@ VartMLRunner::parse_graph_tensor(const std::string& key, const void* model_info,
 		tensor.strides[i] = tensor.size;
 		tensor.size *= tensor.shape[i];
 	}
-	tensor.strides[0]    = tensor.size;
-	tensor.size_in_bytes = tensor.size * get_data_type_size(tensor.data_type);
+	tensor.strides[0]               = tensor.size;
+	tensor.size_in_bytes            = tensor.size * get_data_type_size(tensor.data_type);
+	tensor.allocation_size_in_bytes = tensor.size_in_bytes;
 
 	// Add tensor to quant params with default values.
 	quant_params_[tensor.name].scale         = 0;
 	quant_params_[tensor.name].zero_point    = 0;
 	quant_params_[tensor.name].rounding_mode = RoundingMode::UNKNOWN;
 
-	uint32_t aligned_size = tensor.size_in_bytes;
+	uint32_t aligned_size = tensor.allocation_size_in_bytes;
 	if (!npu_is_xrt_en())
-		aligned_size = npu_get_aligned_size(tensor.size_in_bytes);
+		aligned_size = npu_get_aligned_size(tensor.allocation_size_in_bytes);
 
 	std::vector<std::string>::iterator it;
 
@@ -788,12 +987,12 @@ VartMLRunner::parse_graph_tensor(const std::string& key, const void* model_info,
 	{
 		auto index = std::distance(names_in_.begin(), it);
 
-		tensor.tensor_type        = TensorType::CPU;
-		cpu_input_tensors_[index] = tensor;
-		tensor.tensor_type        = TensorType::HW;
-		tensor.size_in_bytes      = aligned_size;
-		tensor.strides[0]         = tensor.size_in_bytes / get_data_type_size(tensor.data_type);
-		hw_input_tensors_[index]  = tensor;
+		tensor.tensor_type              = TensorType::CPU;
+		cpu_input_tensors_[index]       = tensor;
+		tensor.tensor_type              = TensorType::HW;
+		tensor.allocation_size_in_bytes = aligned_size;
+		tensor.strides[0]        = tensor.allocation_size_in_bytes / get_data_type_size(tensor.data_type);
+		hw_input_tensors_[index] = tensor;
 
 		tensors_[tensor.name] = std::make_pair(TensorDirectionPriv::INPUT, index);
 	}
@@ -801,12 +1000,12 @@ VartMLRunner::parse_graph_tensor(const std::string& key, const void* model_info,
 	{
 		auto index = std::distance(names_out_.begin(), it);
 
-		tensor.tensor_type         = TensorType::CPU;
-		cpu_output_tensors_[index] = tensor;
-		tensor.tensor_type         = TensorType::HW;
-		tensor.size_in_bytes       = aligned_size;
-		tensor.strides[0]          = tensor.size_in_bytes / get_data_type_size(tensor.data_type);
-		hw_output_tensors_[index]  = tensor;
+		tensor.tensor_type              = TensorType::CPU;
+		cpu_output_tensors_[index]      = tensor;
+		tensor.tensor_type              = TensorType::HW;
+		tensor.allocation_size_in_bytes = aligned_size;
+		tensor.strides[0]         = tensor.allocation_size_in_bytes / get_data_type_size(tensor.data_type);
+		hw_output_tensors_[index] = tensor;
 
 		tensors_[tensor.name] = std::make_pair(TensorDirectionPriv::OUTPUT, index);
 	}
@@ -814,9 +1013,9 @@ VartMLRunner::parse_graph_tensor(const std::string& key, const void* model_info,
 	{
 		tensor.tensor_type = TensorType::CPU;
 		cpu_internal_tensors_.push_back(tensor);
-		tensor.tensor_type   = TensorType::HW;
-		tensor.size_in_bytes = aligned_size;
-		tensor.strides[0]    = tensor.size_in_bytes / get_data_type_size(tensor.data_type);
+		tensor.tensor_type              = TensorType::HW;
+		tensor.allocation_size_in_bytes = aligned_size;
+		tensor.strides[0] = tensor.allocation_size_in_bytes / get_data_type_size(tensor.data_type);
 		hw_internal_tensors_.push_back(tensor);
 
 		tensors_[tensor.name] =
@@ -925,7 +1124,9 @@ int VartMLRunner::parse_graph_node(const std::string&           name,
 		    static_cast<size_t>(std::ceil((float)batchSize_ / nb_systems_ / nb_cores_per_system_));
 	}
 
-	// Else if it is an ONNX graph, initialize global context and onnx node.
+	// Else it is an ONNX graph: initialise through ONNX Runtime for now.
+	// After tensor names are resolved below we will offer the node to a
+	// compiled CPU kernel; if one accepts it the ONNX context is released.
 	else
 	{
 		// Initialize global onnx context if not done before.
@@ -972,7 +1173,7 @@ int VartMLRunner::parse_graph_node(const std::string&           name,
 	}
 	else
 	{
-		// For CPU nodes, translate the names only using arm ops.
+		// For CPU kernel nodes, translate the names only using arm ops.
 		node.input_tensors_name.reserve(node.input_count);
 		for (size_t i = 0; i < node.input_count; i++)
 			node.input_tensors_name.push_back(
@@ -986,19 +1187,19 @@ int VartMLRunner::parse_graph_node(const std::string&           name,
 		if (options_.contains("in_shape_format"))
 			for (auto& input_name : node.input_tensors_name)
 				if (is_external_input(input_name))
-					return vart_ml_log_err_msg(
-					    vart_ml_error::CONFIG_BAD_ARGUMENT,
-					    "Cannot modify shape format of tensor %s. Tensor is linked to an ONNX node.\n",
-					    input_name.c_str());
+					return vart_ml_log_err_msg(vart_ml_error::CONFIG_BAD_ARGUMENT,
+					                           "Cannot modify shape format of tensor %s. Tensor is linked to "
+					                           "an ONNX/CPU kernel node.\n",
+					                           input_name.c_str());
 
 		// Can not apply user output format to this node
 		if (options_.contains("out_shape_format"))
 			for (auto& output_name : node.output_tensors_name)
 				if (is_external_output(output_name))
-					return vart_ml_log_err_msg(
-					    vart_ml_error::CONFIG_BAD_ARGUMENT,
-					    "Cannot modify shape format of tensor %s. Tensor is linked to an ONNX node.\n",
-					    output_name.c_str());
+					return vart_ml_log_err_msg(vart_ml_error::CONFIG_BAD_ARGUMENT,
+					                           "Cannot modify shape format of tensor %s. Tensor is linked to "
+					                           "an ONNX/CPU kernel node.\n",
+					                           output_name.c_str());
 	}
 
 	// Determine the way node's external tensors will be linked to execute's args. Only used if the node
@@ -1027,6 +1228,14 @@ int VartMLRunner::parse_graph_node(const std::string&           name,
 	if (node.execution_mode == NodeExecutionMode::NPU)
 		check_err(set_npu_tensors(node));
 
+	// If CPU Kernels are supported:
+	// Run nodes whose sidecar names a compiled CPU kernel through it instead of
+	// ONNX Runtime (see kernel_node_activated for when a node stays on ORT).
+	if (cpu_kernels_supported && node.execution_mode == NodeExecutionMode::ONNX
+	    && kernel_node_activated(model_path_ + node.name))
+		// This kernel init call is allowed to fail, in which case we fallback to ORT.
+		this->kernel_init_node(node);
+
 	// Build ARM operations list.
 	for (auto& name : node.input_tensors_name)
 		if ((err = build_arm_op_in(node, name, arm_ops, arm_ops_[name], name)) != vart_ml_error::SUCCESS)
@@ -1040,8 +1249,21 @@ int VartMLRunner::parse_graph_node(const std::string&           name,
 			return err;
 	}
 
+	// Builders above have finished merging operations and modifying strides.
+	// Finalize stored lists, including when optimization was disabled.
+	for (auto& [tensor_name, operations] : arm_ops_)
+		for (auto& operation : operations)
+			if ((err = finalize_arm_op_sizes(operation)) != vart_ml_error::SUCCESS)
+				return vart_ml_log_err_msg(vart_ml_error::CONFIG_IRIZ_MALFORMED,
+				                           "Invalid ARM buffer span for tensor %s, operation %s.\n",
+				                           tensor_name.c_str(),
+				                           operation.name.c_str());
+
 	// Add node to stat graph.
-	stats_->addSubGraph(node.hash, node.name, node.execution_mode == NodeExecutionMode::ONNX);
+	stats_->addSubGraph(node.hash,
+	                    node.name,
+	                    /* onnxSubGraph_ = */ node.execution_mode == NodeExecutionMode::ONNX,
+	                    /* kernelSubGraph_       = */ node.execution_mode == NodeExecutionMode::CPU);
 
 	return vart_ml_error::SUCCESS;
 }
@@ -1102,7 +1324,9 @@ int VartMLRunner::parse_graph_arm_ops(const std::string&           name,
 	arm_op.input_data_type  = to_data_type(arm_ops_json.at("execution").at("input_type"));
 	arm_op.output_data_type = to_data_type(arm_ops_json.at("execution").at("output_type"));
 
-	arm_op.output_size_in_bytes = output_size * get_data_type_size(arm_op.output_data_type);
+	// Required byte spans are finalized after ARM operation optimization.
+	arm_op.input_size_in_bytes  = 0;
+	arm_op.output_size_in_bytes = 0;
 
 	switch (arm_op.type)
 	{
