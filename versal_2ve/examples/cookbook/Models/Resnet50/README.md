@@ -40,7 +40,7 @@ mounting this cookbook into the container (adjust the license dir and
 `REPOSITORY:TAG` for your install):
 
 ```bash
-docker run -it --rm --network host \
+docker run -it --rm --ulimit stack=-1:-1 --network host \
     -v </yourLicenseDir>:/usr/licenses \
     -v <path>/<to>/cookbook:/cookbook \
     <Docker REPOSITORY:TAG> bash
@@ -59,12 +59,20 @@ quantized model, cache, and outputs here):
 chmod -R a+w Resnet50
 ```
 
+`quantize.py` reads the calibration images with OpenCV (`cv2`), which the Vitis AI
+6.4 Docker image no longer includes. Install it inside the container before
+quantizing:
+
+```bash
+python3 -m pip install opencv-python-headless
+```
+
 ### Target board (run inference / eval)
 
 Running inference (Section 4) and NPU accuracy eval (Section 5) run on
 the **target board**. First **copy or mount this repository onto the board**
-(e.g. via `scp` or NFS) so the compiled `.rai`, `vart_config.json`, and
-`input.bin` are available there:
+(e.g. via `scp` or NFS) so the compiled `.rai` and `vart_config.json` are
+available there:
 
 ```bash
 # from the host, copy the Resnet50 dir to the board (replace TARGET_IP):
@@ -76,10 +84,10 @@ Then, on the board (as root, once per boot), program the PL + AIE overlay via
 
 ```bash
 # program the PL + AIE overlay (mandatory before any AI/ML app):
-sudo fpgautil -b ./overlay/vpl_gen_fixed_pld.pdi -o ./overlay/pl_aiarm.dtbo
+sudo fpgautil -b ./overlay/x_plus_ml.pdi -o ./overlay/x_plus_ml.dtbo
 
 # runtime libraries (FlexML / VOE / VART):
-export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi
+export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi:/usr/lib/python3.12/site-packages/vart_ml/lib/
 ```
 
 See the Vitis AI Gen2 *Quick Start Guide* and the
@@ -102,9 +110,10 @@ This produces `models/resnet50-v1-12.onnx` (the FP32 input to quantization).
 ## 2. Quantize the model (INT8)
 
 Run this **inside the Vitis AI Docker container** (see Section 0 — launch Docker
-first and `chmod -R a+w Resnet50`). Quark calibrates the INT8 scales on a handful
-of representative images; point `--calib-data` at your ImageNet-1k images and cap
-the count with `--max-calib-images`:
+first, `chmod -R a+w Resnet50`, and install `opencv-python-headless`). Quark
+calibrates the INT8 scales on a handful of representative images; point
+`--calib-data` at your ImageNet-1k images and cap the count with
+`--max-calib-images`:
 
 ```bash
 python3 quantize.py --calib-data <imagenet-1k> --max-calib-images 100
@@ -151,37 +160,13 @@ Run on the **target board**. First copy this repo onto the board and run the
 board setup (see Section 0 — `scp` the dir, then program the overlay and set
 `LD_LIBRARY_PATH`).
 
-### Generate input.bin
-
-Before running inference, generate the input binary file:
-
-```bash
-python3 generate_input_bin.py
-```
-
-This creates `input.bin` (602,112 bytes) containing a deterministic random tensor
-with shape `[1, 3, 224, 224]` (NCHW, float32).
-
 ### Run ml_vart
 
 ```bash
-ml_vart --app-config vart_config.json --dry-run --runs 100
+ml_vart --app-config vart_config.json --dry-run --benchmark --runs 100
 ```
 
-`vart_config.json` points at the compiled `.rai` and feeds `input.bin`.
-
-> **Note:** `--dry-run` does not use `input.bin`. To run inference with the generated input, remove `--dry-run` from the command.
-
-For more details on running the models with the `ml_vart` app, see
-[`versal_2ve/examples/cpp_examples/ml_vart`](../../../examples/cpp_examples/ml_vart#inspecting-model-metadata).
-
-> **Note:** `input.bin` is **device-native** (INT8, HW `HCWNC4` layout, 200,704
-> bytes = 224 × 224 × 4, with channels padded 3→4), matching the `.rai`'s
-> `ifm_ddr` buffer, so `ml_vart` performs **no** host-side conversion. The
-> `ifms-config` `name` must be the runner's **device** tensor name
-> `data_QuantizeLinear_Output_4` (the quantized graph's `data` input after its
-> `QuantizeLinear`), **not** the ONNX input name `data`. Outputs written to
-> `output/` are device-native INT8 `[1, 1000]`.
+`vart_config.json` points at the compiled `.rai`.
 
 ---
 
