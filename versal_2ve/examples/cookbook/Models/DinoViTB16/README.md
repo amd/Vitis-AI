@@ -221,9 +221,9 @@ imagenet-1k/
 
 Class label indices are the sorted WNID order shared by train and val.
 
-> On this system the val split is already available at
-> `../../../datasets/imagenet-1k/val_data/<wnid>/*.JPEG` (used in the commands
-> below), so no download is needed to reproduce the baseline.
+In the commands below, replace `<imagenet-1k>` with the path to the
+`imagenet-1k/` directory you prepared above (the one that contains
+`val_data/`).
 
 ### Run the evaluation
 
@@ -234,7 +234,7 @@ own nearest-neighbor search):
 ```bash
 python3 eval_dino_imagenet_knn.py \
     --onnx_model dino-vitb16_last_hidden_state.onnx \
-    --data_root ../../../datasets/imagenet-1k/val_data \
+    --data_root <imagenet-1k>/val_data \
     --target cpu --val_only
 ```
 
@@ -245,7 +245,7 @@ python3 -m pip install pillow
 
 python3 eval_dino_imagenet_knn.py \
     --onnx_model dino-vitb16_last_hidden_state.onnx \
-    --data_root ../../../datasets/imagenet-1k/val_data \
+    --data_root <imagenet-1k>/val_data \
     --target npu \
     --cache_key dino-vitb16_last_hidden_state \
     --val_only
