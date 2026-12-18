@@ -113,6 +113,18 @@ sudo fpgautil -b ./overlay/x_plus_ml.pdi -o ./overlay/x_plus_ml.dtbo
 export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi:/usr/lib/python3.12/site-packages/vart_ml/lib/
 ```
 
+> **Note:** Log in to the board as `root` (not `amd-edf`) for all board steps
+> (overlay setup, `ml_vart`, and NPU evaluation). As `amd-edf`, creating the NPU
+> runtime fails with an error like:
+>
+> ```
+> FlexMLRT Exception: ERROR during FlexMLHWRunner creation: mmap failed: ... Resource temporarily unavailable (err=11)
+> ```
+>
+> The board image does not include every Python package used by the evaluation
+> scripts. If a script fails with `ModuleNotFoundError`, install the missing
+> package on the board, e.g. `python3 -m pip install tqdm`.
+
 See the Vitis AI Gen2 *Quick Start Guide* and the
 [board setup guide](https://vitisai.docs.amd.com/projects/gen2/en/latest/docs/setup_and_installation/board_setup_ospi_sd_eou.html)
 for the complete board bring-up (boot, overlay files, firmware).
@@ -282,6 +294,8 @@ Scheduling Graph) configuration is specified in `tsg_config.json`.
 ---
 
 ## 5. Run inference (on board)
+
+> **Note:** Log in to the board as `root`, not `amd-edf` (see Section 0).
 
 ### Generate hardware-ready input binary
 
