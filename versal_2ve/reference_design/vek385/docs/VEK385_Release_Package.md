@@ -10,9 +10,8 @@ The Vitis AI GitHub repository provides access to the software examples, tutoria
 
 The following TAR files contain the prebuilt boot images for VEK385 board setup that allow you to run these software examples on hardware. Download the archive that matches your board revision:
 
-- [Prebuilt boot images (Rev-B): vai6.4_vek385_RevB_ai_ref_design_boot_images.tar](https://account.amd.com/en/forms/downloads/amd-software-license-agreement-xef.html?filename=vai6.4_vek385_RevB_ai_ref_design_boot_images.tar)
-- [Prebuilt boot images (Rev-B): vai6.4_vek385_RevB_mipi_streaming_ai_ref_design_boot_images.tar](https://account.amd.com/en/forms/downloads/amd-software-license-agreement-xef.html?filename=vai6.4_vek385_RevB_mipi_streaming_ai_ref_design_boot_images.tar)
-- [Prebuilt boot images (Rev-A): vai6.4_vek385_RevA_ai_ref_design_boot_images.tar](https://account.amd.com/en/forms/downloads/amd-software-license-agreement-xef.html?filename=vai6.4_vek385_RevA_ai_ref_design_boot_images.tar)
+- [Prebuilt boot images (Rev-B): vai6.4_vek385_RevB_ai_ref_design_boot_images.tar](https://account.amd.com/en/forms/downloads/eula-for-ai-development-software-xef.html?filename=vai6.4_vek385_RevB_ai_ref_design_boot_images.tar)
+- [Prebuilt boot images (Rev-A): vai6.4_vek385_RevA_ai_ref_design_boot_images.tar](https://account.amd.com/en/forms/downloads/eula-for-ai-development-software-xef.html?filename=vai6.4_vek385_RevA_ai_ref_design_boot_images.tar)
 
 The release package includes:
 
@@ -66,6 +65,16 @@ Review the licensing files under `/home/amd/boot_images`:
 
 - `amd-end-user-license-agreement.pdf`
 - `vitis-ai-vaiml-versal-2ve-vai-6.4-third-party-notices.pdf`
+
+### MIPI Streaming Example
+
+The VEK385 MIPI Streaming AI Reference Design is an additional example that uses this same host environment but requires a Rev-B board and extra camera and display hardware. Its requirements, build steps, and run procedure are in [VEK385 MIPI Streaming AI Reference Design](https://github.com/amd/Vitis-AI/blob/release/6.4/versal_2ve/reference_design/vek385/docs/VEK385_MIPI_Streaming_AI_Reference_Design.md) in the [amd/Vitis-AI](https://github.com/amd/Vitis-AI/tree/release/6.4) repository.
+
+The Vitis AI GitHub repository provides access to the VEK385 MIPI design platform source code.
+
+The following TAR file contains the prebuilt boot images for VEK385 board setup that allow you to run software examples on MIPI streaming enabled hardware. Download the prebuilt boot image archive for the RevB board:
+
+- [Prebuilt boot images (Rev-B): vai6.4_vek385_RevB_mipi_streaming_ai_ref_design_boot_images.tar](https://account.amd.com/en/forms/downloads/eula-for-ai-development-software-xef.html?filename=vai6.4_vek385_RevB_mipi_stream_ai_ref_design_boot_images.tar)
 
 ## 3. Running and Building the VEK385 AI Reference Design
 After the environment is set up, continue as follows:

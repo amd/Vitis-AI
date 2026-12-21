@@ -17,7 +17,7 @@ This page describes how to prepare the host for building the VEK385 reference de
    source <VITIS_INSTALL_PATH>/2026.1/Vitis/settings64.sh
    ```
 
-4. Apply the [required Vivado patches](VEK385_System_Requirements.md#3-required-vivado-patches) **before** running `create_pfm_hw.sh` or `create_vitis_app.sh`:
+4. Apply the [required Vivado patches](../README.md#apply-the-vivado-20261-patches) **before** running `create_pfm_hw.sh` or `create_vitis_app.sh`:
 
    ```bash
    export XILINX_PATH=<AR000040517_PATCH_PATH>/vivado:<AR000040616_PATCH_PATH>/vivado
