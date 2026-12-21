@@ -21,5 +21,5 @@ Repository content for **Vitis AI 6.4** on the **AMD Versal AI Edge Series Gen 2
 ## Typical workflow
 
 1. [Build the reference design](reference_design/README.md)
-2. [Install Vitis AI and bring up the board](https://vitisai.docs.amd.com/)
+2. [Install Vitis AI and bring up the board](reference_design/vek385/docs/VEK385_Release_Package.md)
 3. [Run tutorials and sample apps](examples/README.md)
