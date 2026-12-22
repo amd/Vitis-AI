@@ -301,8 +301,12 @@ also installs `torch`, which `torchvision` depends on; the board needs
 internet access):
 
 ```
-python3 -m pip install torchvision
+python3 -m pip install torchvision --index-url https://download.pytorch.org/whl/cpu
 ```
+
+The `--index-url` option installs the CPU-only build of PyTorch, about 180 MB to
+download. Without it, `pip` installs the CUDA build, which adds about 5.5 GB of
+NVIDIA libraries that the board cannot use.
 
 NumPy, Pillow and ONNX Runtime with the Vitis AI EP are provided by the board
 image. `runmodel.py` (step 6) needs no additional packages.
