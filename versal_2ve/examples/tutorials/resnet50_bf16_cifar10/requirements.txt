@@ -2,7 +2,13 @@
 # exact pins (==) would make pip replace them (for example downgrading
 # NumPy 2.x to 1.26.4), which breaks the Docker's own packages built against
 # NumPy 2 (ml_dtypes, onnx, flexmlrt, ...).
+#
+# onnx is needed by torch.onnx.export in prepare_model_data.py. onnxruntime is
+# not listed on purpose: the Vitis AI Docker and the board provide it as
+# onnxruntime-vitisai, and installing the onnxruntime package from PyPI would
+# replace the Vitis AI Execution Provider.
 torch>=2.5.1
 torchvision>=0.20.1
 numpy>=1.26.4
+onnx
 pillow

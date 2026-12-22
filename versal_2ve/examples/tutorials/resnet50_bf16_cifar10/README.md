@@ -100,7 +100,13 @@ python3 prepare_model_data.py
 All the required packages are already present in the Vitis AI Docker.
 `requirements.txt` only sets minimum versions, so the `pip install` step keeps
 the versions provided by the Docker and only installs packages that are
-missing. It is listed for environments that do not provide them.
+missing. It is listed for environments that do not provide them. Outside the
+Docker, `pip` installs the latest PyTorch, and `prepare_model_data.py` exports
+the model with the TorchScript-based exporter (`dynamo=False`), which needs the
+`onnx` package listed in `requirements.txt`. `onnxruntime` is not listed:
+install the Vitis AI build of ONNX Runtime from the Vitis AI release instead of
+the `onnxruntime` package from PyPI, which does not include the Vitis AI
+Execution Provider.
 
 > **Note:** Do not pin these packages to exact versions (for example
 > `numpy==1.26.4`) inside the Vitis AI Docker. Recent Docker releases ship
@@ -189,6 +195,13 @@ Top-1 accuracy on 10 images: 90.00% (9/10)
 Use `--num-images` to classify more images; over the full CIFAR-10 test set
 (`--num-images 10000`) this model reaches a top-1 accuracy of 81.68%.
 
+The images are classified directly from the CIFAR-10 test set in
+`data/cifar-10-batches-py`; no files are written. To also save the classified
+images as PNG files, pass a writable directory with `--save-images`, for
+example `python3 predict.py --save-images images`. The directory is created if
+it does not exist, and the script stops with an error before running the model
+if it cannot write to it.
+
 3. Inside the docker, compile the ONNX model with Vitis AI flow:
 
 ```
@@ -275,11 +288,28 @@ graph — the conversion to BF16 is done by the compiler.
 export LD_LIBRARY_PATH=/usr/lib/python3.12/site-packages/flexmlrt/lib/:/usr/lib/python3.12/site-packages/voe/lib/:/usr/lib/python3.12/site-packages/onnxruntime/capi:/usr/lib/python3.12/site-packages/vart_ml/lib:/usr/lib/python3.12/site-packages/vart_x/lib
 ```
 
-5. Run the inference on the board. The working directory can be mounted on the board or copied to the board by scp:
+5. Run the inference on the board. The working directory can be mounted on the board or copied to the board by scp. It must contain the CIFAR-10 test set in `data/cifar-10-batches-py` and the compiled model in `my_cache_dir`, both created in the previous steps:
 
 ```
 scp -r <USER NAME>@<HOST MACHINE>:/<path to resnet50_bf16_cifar10> .
 cd resnet50_bf16_cifar10
+```
+
+`predict.py` reads the CIFAR-10 test set with `torchvision`, which is not part
+of the board image. Install it on the board before running the inference (this
+also installs `torch`, which `torchvision` depends on; the board needs
+internet access):
+
+```
+python3 -m pip install torchvision
+```
+
+NumPy, Pillow and ONNX Runtime with the Vitis AI EP are provided by the board
+image. `runmodel.py` (step 6) needs no additional packages.
+
+Run the inference:
+
+```
 python3 predict.py --ep npu
 ```
 
@@ -412,7 +442,7 @@ interruptions. All of the following cases passed:
 | `prepare_model_data.py` | Downloads CIFAR-10 and exports `models/resnet_trained_for_cifar10.onnx` from the provided weights (optional `--train --num_epochs <N>` to train from randomly initialized weights instead). |
 | `resnet_utils.py` | Directory helpers and the CIFAR-10 ResNet-50 model definition. |
 | `compile.py` | Compiles the ONNX model with the Vitis AI EP (BF16 conversion by the VAIML compiler). |
-| `predict.py` | CIFAR-10 classification on CPU (`--ep cpu`, default) or NPU (`--ep npu`). |
+| `predict.py` | CIFAR-10 classification on CPU (`--ep cpu`, default) or NPU (`--ep npu`); `--save-images DIR` also saves the classified images as PNG files. |
 | `runmodel.py` | Runs the model on CPU and NPU and compares the outputs. |
 | `vitisai_config.json` | Vitis AI EP configuration: device `ve2-xc2ve3858`, `enable_f32_to_bf16_conversion`. |
 | `models/resnet_trained_for_cifar10.pt` | CIFAR-10 trained ResNet-50 weights (`state_dict`, stored with Git LFS). |

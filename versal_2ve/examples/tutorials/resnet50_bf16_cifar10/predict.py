@@ -4,6 +4,7 @@
 
 import argparse
 import pathlib
+import tempfile
 
 import numpy as np
 import onnxruntime
@@ -11,6 +12,22 @@ from PIL import Image
 from torchvision.datasets import CIFAR10
 
 from resnet_utils import get_directories
+
+
+def writable_dir(value):
+    """Create the directory if needed and check that a file can be written to it.
+
+    A real write is attempted because os.access() is not reliable on network
+    file systems, for example an NFS share mounted on the board.
+    """
+    path = pathlib.Path(value).resolve()
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=path):
+            pass
+    except OSError as e:
+        raise argparse.ArgumentTypeError(f"cannot write to directory {path}: {e}")
+    return path
 
 
 def main():
@@ -23,9 +40,16 @@ def main():
         help="EP backend selection",
     )
     parser.add_argument("--num-images", type=int, default=10)
+    parser.add_argument(
+        "--save-images",
+        type=writable_dir,
+        metavar="DIR",
+        help="also save the classified images as PNG files to DIR "
+        "(created if missing, must be writable)",
+    )
     opt = parser.parse_args()
 
-    current_dir, models_dir, data_dir, cache_dir = get_directories()
+    _, models_dir, data_dir, cache_dir = get_directories()
     onnx_model_path = str(models_dir / "resnet_trained_for_cifar10.onnx")
     config_file = "vitisai_config.json"
     cache_key = pathlib.Path(onnx_model_path).stem
@@ -63,18 +87,11 @@ def main():
     labels = np.array(dataset.targets)
     label_names = dataset.classes
 
-    # create images folder
-    dirname = current_dir / "images"
-    dirname.mkdir(parents=True, exist_ok=True)
-
-    # Extract and dump the first images
-    for i in range(0, opt.num_images):
-        Image.fromarray(images[i]).save(str(dirname / f"image_{i}.png"))
-
-    # Pick dumped images and predict
     correct = 0
     for i in range(0, opt.num_images):
-        image = Image.open(str(dirname / f"image_{i}.png")).convert("RGB")
+        image = Image.fromarray(images[i]).convert("RGB")
+        if opt.save_images:
+            image.save(str(opt.save_images / f"image_{i}.png"))
         # Resize the image to match the input size expected by the model
         image = image.resize((32, 32))
         image_array = np.array(image).astype(np.float32)
