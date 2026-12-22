@@ -279,10 +279,15 @@ def export_to_onnx(model, models_dir):
     model.eval()
     dummy_inputs = torch.randn(1, 3, 32, 32)
     onnx_model_path = str(models_dir / "resnet_trained_for_cifar10.onnx")
+    # dynamo=False selects the TorchScript-based exporter, the default before
+    # PyTorch 2.9. It needs only the onnx package and honors opset_version. The
+    # newer default exporter also needs onnxscript, ignores opset_version=17
+    # and stores the weights in a separate .onnx.data file.
     torch.onnx.export(
         model,
         dummy_inputs,
         onnx_model_path,
+        dynamo=False,
         export_params=True,
         opset_version=17,
         input_names=["input"],
