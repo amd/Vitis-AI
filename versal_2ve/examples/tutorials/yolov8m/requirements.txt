@@ -1,7 +1,9 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.13.0
-torchvision==0.18.0
+torch
+torchvision
 ultralytics==8.3.225
 tqdm
 pycocotools
 wget
+opencv-python-headless
+typing_extensions
